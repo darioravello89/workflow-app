@@ -1,0 +1,121 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using WorkflowApp.Core;
+
+namespace WorkflowApp.Tests;
+
+public sealed class WorkflowStatusPublisherTests
+{
+    [Fact]
+    public async Task PostsOnlyBoundedSanitizedCurrentLaneStatus()
+    {
+        using var handler = new CaptureHandler();
+        using var client = new HttpClient(handler);
+        await using var publisher = new WorkflowStatusPublisher(client, "fixture-token");
+        var now = DateTimeOffset.UtcNow;
+        var current = Card("680000000000000000000001", now) with
+        {
+            Name = "Una tarjeta\r\n" + new string('x', 180),
+            Phase = "Respuesta móvil pendiente",
+            Owner = "Operador",
+            Pending = "C:\\private\\checkpoint.json",
+            Blocker = "C:\\private\\credentials",
+            Evidence = [new("Recibo local", "C:\\private\\question.json", now, "https://private.example")]
+        };
+        var historical = Card("680000000000000000000002", now) with { IsInLane = false, IsStale = true };
+
+        Assert.True(publisher.Submit(new(now, null, [current, historical], BaselineRead: true)));
+        var captured = await handler.Captured.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(HttpMethod.Post, captured.Method);
+        Assert.Equal("https://backend.xsoft-sistemas.com/api/internal/workflow/status", captured.Url);
+        Assert.Equal("Bearer fixture-token", captured.Authorization);
+        Assert.DoesNotContain("private", captured.Body);
+        Assert.DoesNotContain("fixture-token", captured.Body);
+
+        using var json = JsonDocument.Parse(captured.Body);
+        var data = json.RootElement;
+        Assert.EndsWith("Z", data.GetProperty("observedAt").GetString());
+        var item = Assert.Single(data.GetProperty("items").EnumerateArray());
+        Assert.Equal(current.CardId, item.GetProperty("cardId").GetString());
+        Assert.Equal("qa_correction", item.GetProperty("kind").GetString());
+        Assert.Equal("Respuesta móvil pendiente", item.GetProperty("phase").GetString());
+        Assert.Equal("Responder en la bandeja móvil.", item.GetProperty("pending").GetString());
+        Assert.Equal("Operador", item.GetProperty("owner").GetString());
+        Assert.Equal("La revisión espera respuesta del operador.", item.GetProperty("blocker").GetString());
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("admissionId").ValueKind);
+        Assert.Equal(180, item.GetProperty("title").GetString()!.Length);
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        while (publisher.ConfirmedAt is null) await Task.Delay(10, stop.Token);
+        Assert.Equal(now, publisher.ConfirmedAt);
+    }
+
+    [Fact]
+    public async Task SkipsStalePartialAndOversizeSnapshots()
+    {
+        using var handler = new CaptureHandler();
+        using var client = new HttpClient(handler);
+        await using var publisher = new WorkflowStatusPublisher(client, "fixture-token");
+        var now = DateTimeOffset.UtcNow;
+        var card = Card("680000000000000000000001", now);
+
+        Assert.False(publisher.Submit(new(now, "Lectura parcial", [card], BaselineRead: true)));
+        Assert.False(publisher.Submit(new(now, null, [card with { IsStale = true }], BaselineRead: true)));
+        Assert.False(publisher.Submit(new(now, null, [card], BaselineRead: false)));
+        Assert.False(publisher.Submit(new(now, null,
+            Enumerable.Range(1, 101).Select(number => Card(number.ToString("x24"), now)).ToArray(), BaselineRead: true)));
+        Assert.False(handler.Captured.Task.IsCompleted);
+    }
+
+    [Fact]
+    public async Task EmptySuccessfulObservationCanClearTheCurrentLane()
+    {
+        using var handler = new CaptureHandler();
+        using var client = new HttpClient(handler);
+        await using var publisher = new WorkflowStatusPublisher(client, "fixture-token");
+        Assert.True(publisher.Submit(new(DateTimeOffset.UtcNow, null, [], BaselineRead: true)));
+
+        using var payload = JsonDocument.Parse((await handler.Captured.Task.WaitAsync(TimeSpan.FromSeconds(3))).Body);
+        Assert.Empty(payload.RootElement.GetProperty("items").EnumerateArray());
+    }
+
+    [Fact]
+    public async Task ARejectedWriteSurfacesOnlySafeStatus()
+    {
+        using var handler = new CaptureHandler(HttpStatusCode.Forbidden);
+        using var client = new HttpClient(handler);
+        await using var publisher = new WorkflowStatusPublisher(client, "fixture-token");
+        Assert.True(publisher.Submit(new(DateTimeOffset.UtcNow, null, [], BaselineRead: true)));
+        await handler.Captured.Task.WaitAsync(TimeSpan.FromSeconds(3));
+
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        while (publisher.Warning is null) await Task.Delay(10, stop.Token);
+        Assert.Equal("Backend rechazó el acceso del publicador de estado.", publisher.Warning);
+        Assert.Null(publisher.ConfirmedAt);
+    }
+
+    private static CardObservation Card(string id, DateTimeOffset now) =>
+        new(id, "Tarjeta sintética", "aBc12345", "observed:" + id, now, EntryKind.QaCorrection, true, false, false,
+            "Desarrollo", "Revisar esta etapa.", null, null, now, []);
+
+    private sealed record CapturedRequest(HttpMethod Method, string Url, string? Authorization, string Body);
+
+    private sealed class CaptureHandler(HttpStatusCode status = HttpStatusCode.OK) : HttpMessageHandler
+    {
+        public TaskCompletionSource<CapturedRequest> Captured { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var text = await request.Content!.ReadAsStringAsync(cancellationToken);
+            using var sent = JsonDocument.Parse(text);
+            var observedAt = sent.RootElement.GetProperty("observedAt").GetString();
+            Captured.TrySetResult(new(request.Method, request.RequestUri!.AbsoluteUri,
+                request.Headers.Authorization?.ToString(), text));
+            var reply = JsonSerializer.Serialize(new { data = new { observedAt, accepted = true } });
+            return new HttpResponseMessage(status)
+            {
+                Content = new StringContent(reply, Encoding.UTF8, "application/json")
+            };
+        }
+    }
+}

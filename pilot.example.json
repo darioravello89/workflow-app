@@ -1,0 +1,8 @@
+{
+  "boardId": "000000000000000000000001",
+  "laneId": "000000000000000000000002",
+  "qaLaneIds": ["000000000000000000000003", "000000000000000000000004"],
+  "coordinatorRoot": null,
+  "pollSeconds": 60,
+  "publishStatus": false
+}

@@ -1,0 +1,370 @@
+<Window x:Class="WorkflowApp.Desktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="Workflow App" Icon="Assets/WorkflowApp.ico" Width="1200" Height="780" MinWidth="840" MinHeight="580"
+        WindowStartupLocation="CenterScreen" Background="{StaticResource Canvas}" Foreground="{StaticResource Ink}"
+        FontFamily="Segoe UI" FontSize="14" UseLayoutRounding="True"
+        TextOptions.TextFormattingMode="Display" Closed="Window_Closed">
+    <Window.Resources>
+        <Style x:Key="SmallLabel" TargetType="TextBlock">
+            <Setter Property="FontSize" Value="12"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+        </Style>
+        <Style x:Key="Value" TargetType="TextBlock">
+            <Setter Property="TextWrapping" Value="Wrap"/>
+            <Setter Property="Foreground" Value="{StaticResource Ink}"/>
+        </Style>
+        <Style x:Key="Badge" TargetType="Border">
+            <Setter Property="Background" Value="{StaticResource TintedSurface}"/>
+            <Setter Property="TextElement.Foreground" Value="{StaticResource Muted}"/>
+            <Setter Property="CornerRadius" Value="5"/>
+            <Setter Property="Padding" Value="8,3"/>
+        </Style>
+        <Style x:Key="PhaseBadge" TargetType="Border" BasedOn="{StaticResource Badge}">
+            <Setter Property="HorizontalAlignment" Value="Left"/>
+            <Style.Triggers>
+                <Trigger Property="Tag" Value="Active">
+                    <Setter Property="Background" Value="{StaticResource BlueSelection}"/>
+                    <Setter Property="TextElement.Foreground" Value="{StaticResource Navy}"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Waiting">
+                    <Setter Property="Background" Value="#FFF2D9"/>
+                    <Setter Property="TextElement.Foreground" Value="{StaticResource Warning}"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Blocked">
+                    <Setter Property="Background" Value="#FBE8ED"/>
+                    <Setter Property="TextElement.Foreground" Value="#81233A"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Finished">
+                    <Setter Property="Background" Value="#E1F4ED"/>
+                    <Setter Property="TextElement.Foreground" Value="#0B5748"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="ApprovalCountBadge" TargetType="Border" BasedOn="{StaticResource Badge}">
+            <Setter Property="Background" Value="{StaticResource BlueTint}"/>
+            <Setter Property="TextElement.Foreground" Value="{StaticResource Navy}"/>
+            <Style.Triggers>
+                <Trigger Property="Tag" Value="Pending">
+                    <Setter Property="Background" Value="{StaticResource Accent}"/>
+                    <Setter Property="TextElement.Foreground" Value="{StaticResource Surface}"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Unavailable">
+                    <Setter Property="Background" Value="#FFF2D9"/>
+                    <Setter Property="TextElement.Foreground" Value="{StaticResource Warning}"/>
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="Filter" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{StaticResource Muted}"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="FocusVisualStyle" Value="{DynamicResource {x:Static SystemParameters.FocusVisualStyleKey}}"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="FilterSurface" CornerRadius="4" Background="Transparent" Padding="10,6">
+                            <ContentPresenter RecognizesAccessKey="True"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="FilterSurface" Property="Background" Value="{StaticResource BlueSelection}"/>
+                                <Setter Property="Foreground" Value="{StaticResource Navy}"/>
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="FilterSurface" Property="Opacity" Value="0.8"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="CardItem" TargetType="ListBoxItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="Padding" Value="12,10"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Border x:Name="ItemSurface" Background="{TemplateBinding Background}" BorderBrush="{StaticResource Line}"
+                                BorderThickness="1" CornerRadius="6" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="ItemSurface" Property="Background" Value="{StaticResource TintedSurface}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="ItemSurface" Property="Background" Value="{StaticResource BlueTint}"/>
+                                <Setter TargetName="ItemSurface" Property="BorderBrush" Value="{StaticResource ControlLine}"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocused" Value="True">
+                                <Setter TargetName="ItemSurface" Property="BorderBrush" Value="{StaticResource FocusBlue}"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="Auto"/>
+            <RowDefinition Height="*"/>
+        </Grid.RowDefinitions>
+
+        <Border Background="{StaticResource Header}" Padding="24,16">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <Border Width="40" Height="40" Background="{StaticResource Navy}" CornerRadius="8" VerticalAlignment="Center">
+                    <Path Width="22" Height="20" Stretch="Uniform" HorizontalAlignment="Center" VerticalAlignment="Center"
+                          Stroke="{StaticResource Sky}" StrokeThickness="1.5" StrokeLineJoin="Round"
+                          Data="M2,3 L19,3 M2,10 L11,10 M2,17 L8,17 M13,14 L16,17 L22,11"/>
+                </Border>
+                <StackPanel Grid.Column="1" Margin="12,0,16,0" VerticalAlignment="Center">
+                    <TextBlock Text="Workflow App" Foreground="{StaticResource Surface}" FontSize="21" FontWeight="SemiBold"/>
+                    <TextBlock Text="Seguimiento de tarjetas XSoft" Foreground="{StaticResource BlueSelection}" FontSize="12"/>
+                </StackPanel>
+                <Border Grid.Column="2" CornerRadius="5" Background="{StaticResource Navy}" Padding="9,5" VerticalAlignment="Center">
+                    <TextBlock x:Name="ModeLabel" Text="Solo lectura" Foreground="{StaticResource BlueSelection}" FontWeight="SemiBold" FontSize="12"/>
+                </Border>
+            </Grid>
+        </Border>
+
+        <Border Grid.Row="1" Background="{StaticResource TintedSurface}" BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1"
+                Padding="24,11">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                </Grid.ColumnDefinitions>
+                <StackPanel Margin="0,0,12,0" VerticalAlignment="Center">
+                    <TextBlock x:Name="SyncStatus" FontWeight="SemiBold" FontSize="13" TextWrapping="Wrap"
+                               Text="Esperando primera consulta"/>
+                    <TextBlock x:Name="SyncWarning" TextWrapping="Wrap" Foreground="{StaticResource Warning}" FontSize="12"
+                               Margin="0,3,0,0" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+                </StackPanel>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="ApprovalsButton" Style="{StaticResource Action}"
+                            Click="ApprovalsButton_Click" Margin="0,0,8,0" AutomationProperties.Name="Aprobaciones">
+                        <StackPanel Orientation="Horizontal">
+                            <AccessText Text="A_probaciones" VerticalAlignment="Center"/>
+                            <Border x:Name="ApprovalsBadge" Style="{StaticResource ApprovalCountBadge}" Margin="8,0,0,0">
+                                <TextBlock x:Name="ApprovalsBadgeText" Text="Ingresá" FontSize="12" AutomationProperties.LiveSetting="Polite"/>
+                            </Border>
+                        </StackPanel>
+                    </Button>
+                    <Button x:Name="RefreshButton" Style="{StaticResource PrimaryAction}" Content="_Actualizar"
+                            Click="RefreshButton_Click" AutomationProperties.Name="Actualizar tarjetas"/>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <Grid Grid.Row="2" Margin="18">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="316"/>
+                <ColumnDefinition Width="16"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+
+            <Border Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="9">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <StackPanel Margin="14,14,14,9">
+                        <Grid>
+                            <TextBlock Text="Tarjetas" FontSize="18" FontWeight="SemiBold"/>
+                            <TextBlock x:Name="CardCount" HorizontalAlignment="Right" VerticalAlignment="Center"
+                                       Style="{StaticResource SmallLabel}"/>
+                        </Grid>
+                        <StackPanel Orientation="Horizontal" Margin="0,9,0,0">
+                            <RadioButton x:Name="LaneFilter" Style="{StaticResource Filter}" GroupName="Cards" Content="_En columna"
+                                         IsChecked="True" Checked="Filter_Checked" Margin="0,0,6,0"/>
+                            <RadioButton x:Name="HistoryFilter" Style="{StaticResource Filter}" GroupName="Cards" Content="_Historial local"
+                                         Checked="Filter_Checked"/>
+                        </StackPanel>
+                    </StackPanel>
+
+                    <Grid Grid.Row="1" Margin="12,0,12,8">
+                        <ListBox x:Name="CardsList" BorderThickness="0" Background="{StaticResource Surface}" ItemContainerStyle="{StaticResource CardItem}"
+                                 ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto"
+                                 VirtualizingPanel.ScrollUnit="Pixel" AutomationProperties.Name="Tarjetas observadas"
+                                 SelectionChanged="CardsList_SelectionChanged">
+                            <ListBox.ItemTemplate>
+                                <DataTemplate>
+                                    <StackPanel>
+                                        <TextBlock Text="{Binding KindLabel}" Style="{StaticResource SmallLabel}" Foreground="{StaticResource Accent}"
+                                                   Margin="0,0,0,3"/>
+                                        <TextBlock Text="{Binding Observation.Name}" FontWeight="SemiBold"
+                                                   TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="44"/>
+                                        <Border Style="{StaticResource PhaseBadge}" Tag="{Binding PhaseTone}" Margin="0,6,0,0">
+                                            <TextBlock Text="{Binding PhaseBadge}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                        </Border>
+                                        <TextBlock Text="{Binding Subtitle}" FontSize="12" Foreground="{StaticResource Muted}"
+                                                   TextWrapping="Wrap">
+                                            <TextBlock.Style>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Margin" Value="0,4,0,0"/>
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding Subtitle}" Value="">
+                                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBlock.Style>
+                                        </TextBlock>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </ListBox.ItemTemplate>
+                        </ListBox>
+                        <TextBlock x:Name="ListEmpty" TextWrapping="Wrap" Foreground="{StaticResource Muted}"
+                                   HorizontalAlignment="Left" VerticalAlignment="Top" Margin="4,12,4,0" IsHitTestVisible="False"/>
+                    </Grid>
+
+                    <Border Grid.Row="2" BorderBrush="{StaticResource Line}" BorderThickness="0,1,0,0" Padding="12">
+                        <Button x:Name="ReplayToggle" Content="Consultar ingreso anterior" HorizontalAlignment="Stretch"
+                                Style="{StaticResource Action}" Click="ReplayToggle_Click"/>
+                    </Border>
+                </Grid>
+            </Border>
+
+            <Border Grid.Column="2" Background="{StaticResource Surface}" BorderBrush="{StaticResource Line}" BorderThickness="1" CornerRadius="9">
+                <Grid>
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="*"/>
+                    </Grid.RowDefinitions>
+                    <Border x:Name="ReplayPanel" Visibility="Collapsed" Background="{StaticResource TintedSurface}" Padding="16"
+                            BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" CornerRadius="8,8,0,0">
+                        <StackPanel>
+                            <TextBlock Text="Consultar ingreso anterior" FontSize="16" FontWeight="SemiBold"/>
+                            <TextBlock Text="Usá el enlace o código de la tarjeta y el ID del ingreso en Trello."
+                                       Foreground="{StaticResource Muted}" TextWrapping="Wrap" Margin="0,3,0,10"/>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="10"/>
+                                    <ColumnDefinition Width="Auto"/>
+                                </Grid.ColumnDefinitions>
+                                <StackPanel>
+                                    <TextBlock x:Name="ReplayCardLabel" Text="Tarjeta" Style="{StaticResource SmallLabel}"/>
+                                    <TextBox x:Name="ReplayCardInput" AutomationProperties.LabeledBy="{Binding ElementName=ReplayCardLabel}"
+                                             Padding="6" MinHeight="33" Margin="0,3,0,0" MaxLength="512" KeyDown="ReplayInput_KeyDown"/>
+                                </StackPanel>
+                                <StackPanel Grid.Column="2">
+                                    <TextBlock x:Name="ReplayEntryLabel" Text="ID del ingreso" Style="{StaticResource SmallLabel}"/>
+                                    <TextBox x:Name="ReplayEntryInput" AutomationProperties.LabeledBy="{Binding ElementName=ReplayEntryLabel}"
+                                             Padding="6" MinHeight="33" Margin="0,3,0,0" MaxLength="48" KeyDown="ReplayInput_KeyDown"/>
+                                </StackPanel>
+                                <Button Grid.Column="4" x:Name="ReplayRun" Content="Consultar" Style="{StaticResource Action}"
+                                        Click="ReplayRun_Click" VerticalAlignment="Bottom" MinHeight="33"/>
+                            </Grid>
+                            <TextBlock x:Name="ReplayFeedback" Visibility="Collapsed" TextWrapping="Wrap" Margin="0,8,0,0"
+                                       Foreground="{StaticResource Warning}" FontSize="12" AutomationProperties.LiveSetting="Polite"/>
+                        </StackPanel>
+                    </Border>
+
+                    <Grid Grid.Row="1">
+                        <StackPanel x:Name="DetailEmpty" VerticalAlignment="Center" HorizontalAlignment="Center" Margin="24"
+                                    MaxWidth="420">
+                            <TextBlock x:Name="DetailEmptyHeading" Text="Seleccioná una tarjeta" FontSize="21"
+                                       FontWeight="SemiBold" TextAlignment="Center" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="DetailEmptyText" Text="Vas a ver su etapa y la evidencia de la clasificación."
+                                       Foreground="{StaticResource Muted}" Margin="0,7,0,0" TextAlignment="Center"
+                                       TextWrapping="Wrap"/>
+                        </StackPanel>
+                        <ScrollViewer x:Name="DetailScroller" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
+                                      HorizontalScrollBarVisibility="Disabled" Padding="22">
+                            <StackPanel>
+                                <TextBlock x:Name="DetailKind" Style="{StaticResource SmallLabel}" Foreground="{StaticResource Accent}"/>
+                                <TextBlock x:Name="DetailTitle" FontSize="24" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,3,0,10"/>
+                                <Border Background="{StaticResource TintedSurface}" BorderBrush="{StaticResource Line}" BorderThickness="1"
+                                        CornerRadius="7" Padding="12">
+                                    <StackPanel>
+                                        <Grid Margin="0,0,0,10">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Border x:Name="DetailPhaseBadge" Style="{StaticResource PhaseBadge}" VerticalAlignment="Center">
+                                                <TextBlock x:Name="DetailStatus" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"
+                                                           AutomationProperties.LiveSetting="Polite"/>
+                                            </Border>
+                                            <TextBlock Grid.Column="1" x:Name="DetailDuration" Style="{StaticResource SmallLabel}"
+                                                       TextWrapping="Wrap" Margin="10,0,0,0" VerticalAlignment="Center"/>
+                                        </Grid>
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="105"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Grid.RowDefinitions>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
+                                                <RowDefinition Height="Auto"/>
+                                            </Grid.RowDefinitions>
+                                            <TextBlock Text="Etapa" Style="{StaticResource SmallLabel}" Margin="0,2,8,6"/>
+                                            <TextBlock Grid.Column="1" x:Name="DetailPhase" Style="{StaticResource Value}"
+                                                       FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                            <TextBlock Grid.Row="1" Text="Quién debe actuar" Style="{StaticResource SmallLabel}"
+                                                       TextWrapping="Wrap" Margin="0,2,8,6"/>
+                                            <TextBlock Grid.Row="1" Grid.Column="1" x:Name="DetailOwner" Style="{StaticResource Value}"
+                                                       FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                            <TextBlock Grid.Row="2" Text="Qué falta" Style="{StaticResource SmallLabel}" Margin="0,2,8,6"/>
+                                            <TextBlock Grid.Row="2" Grid.Column="1" x:Name="DetailPending" Style="{StaticResource Value}"
+                                                       Margin="0,0,0,6"/>
+                                            <TextBlock Grid.Row="3" Text="Bloqueo o espera" Style="{StaticResource SmallLabel}" TextWrapping="Wrap" Margin="0,2,8,0"/>
+                                            <TextBlock Grid.Row="3" Grid.Column="1" x:Name="DetailBlocker" Style="{StaticResource Value}"/>
+                                        </Grid>
+                                    </StackPanel>
+                                </Border>
+                                <TextBlock x:Name="DetailAdmission" Foreground="{StaticResource Muted}" FontSize="12"
+                                           TextWrapping="Wrap" Margin="0,8,0,4"/>
+                                <TextBlock x:Name="OpenCard">
+                                    <Hyperlink x:Name="OpenCardLink" Click="OpenCardLink_Click" Foreground="{StaticResource Accent}">Abrir en Trello</Hyperlink>
+                                </TextBlock>
+                                <TextBlock x:Name="DetailVerified" Foreground="{StaticResource Muted}" FontSize="12"
+                                           TextWrapping="Wrap" Margin="0,4,0,18"/>
+                                <TextBlock Text="Evidencia" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                <TextBlock x:Name="EvidenceEmpty" Text="Todavía no hay evidencia disponible."
+                                           Foreground="{StaticResource Muted}" Visibility="Collapsed"/>
+                                <ItemsControl x:Name="EvidenceList">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate>
+                                            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="0,8,0,9">
+                                                <StackPanel>
+                                                    <TextBlock Text="{Binding Caption}" Style="{StaticResource SmallLabel}" TextWrapping="Wrap"/>
+                                                    <TextBlock Text="{Binding Evidence.Summary}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                                                    <TextBlock Margin="0,4,0,0" Visibility="{Binding LinkVisibility}">
+                                                        <Hyperlink Tag="{Binding Link}" Click="EvidenceLink_Click"
+                                                                   Foreground="{StaticResource Accent}">Abrir evidencia</Hyperlink>
+                                                    </TextBlock>
+                                                </StackPanel>
+                                            </Border>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </StackPanel>
+                        </ScrollViewer>
+                    </Grid>
+                </Grid>
+            </Border>
+        </Grid>
+    </Grid>
+</Window>

@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>WorkflowApp</AssemblyName>
+    <Version>1.2.0</Version>
+    <ApplicationIcon>Assets\WorkflowApp.ico</ApplicationIcon>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Using Remove="System.Drawing;System.Windows.Forms" />
+    <ProjectReference Include="..\WorkflowApp.Core\WorkflowApp.Core.csproj" />
+    <Resource Include="Assets\WorkflowApp.ico" />
+  </ItemGroup>
+</Project>

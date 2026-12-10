@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/WorkflowApp.Core/WorkflowApp.Core.csproj" />
+    <Project Path="src/WorkflowApp.Desktop/WorkflowApp.Desktop.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/WorkflowApp.Tests/WorkflowApp.Tests.csproj" />
+  </Folder>
+</Solution>
