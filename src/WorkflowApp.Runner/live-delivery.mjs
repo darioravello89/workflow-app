@@ -102,7 +102,7 @@ function stableReceipt(step, receipt) {
   return { ...fields, ...(step === 'qa-move' ? { position: receipt.position } : {}) };
 }
 
-export function readClosedXGestionDelivery(stateDir, card) {
+export function readXGestionDelivery(stateDir, card) {
   if (card.source !== 'xgestion' || !id.test(card.cardId ?? '') || !id.test(card.entryActionId ?? '')) return null;
   let db;
   try {
@@ -110,10 +110,12 @@ export function readClosedXGestionDelivery(stateDir, card) {
     if (db.prepare('PRAGMA application_id').get().application_id !== DB_APPLICATION) return null;
     const key = hash([card.cardId, card.entryActionId]);
     const plan = db.prepare('SELECT scope, closed FROM plans WHERE key=?').get(key);
-    if (plan?.closed !== 1) return null;
+    if (!plan) return null;
     const scope = normalize(JSON.parse(plan.scope));
     if (scope.cardId !== card.cardId || scope.entryActionId !== card.entryActionId ||
         scope.branch !== card.branch || scope.qaCommentId !== (card.pendingQaCommentId ?? null)) return null;
+    if (plan.closed === 0) return { closed: false };
+    if (plan.closed !== 1) return null;
     const steps = [...dependencies.keys()].filter(step => scope.branch.endsWith('-lts') || !step.startsWith('installer-'));
     const evidence = new Map();
     const operation = db.prepare('SELECT state, receipt FROM effects WHERE plan=? AND step=?');
@@ -125,7 +127,8 @@ export function readClosedXGestionDelivery(stateDir, card) {
       evidence.set(step, receipt);
     }
     const { sha256, snapshot, buildRoot } = evidence.get('jar-seal');
-    return { commit: scope.commit, branch: scope.branch, owner: scope.owner, sha256, snapshot, buildRoot,
+    return { closed: true, cardId: scope.cardId, entryActionId: scope.entryActionId, qaCommentId: scope.qaCommentId,
+      commit: scope.commit, branch: scope.branch, owner: scope.owner, sha256, snapshot, buildRoot,
       commentId: evidence.get('qa-comment').commentId, listId: scope.qaListId };
   } catch {
     return null;

@@ -58,6 +58,62 @@ test('reconcilia los bytes del trabajador en un ancestro sin liberar un checkout
   assert.equal(await workers.verifyCompletedCheckout({ job: modified, delivery }), false);
 });
 
+test('archiva sólo la preparación sellada cuando el mismo ingreso se entregó desde otro checkout', async t => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'workflow-superseded-checkout-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const checkout = join(directory, 'development'), archive = join(directory, 'archive');
+  await mkdir(checkout);
+  const branch = 'release/189-lts', remote = 'origin', repository = 'darioravello89/xgestion2';
+  const git = async (cwd, args, encoding = 'utf8') => {
+    if (args[0] === 'ls-remote') return `${commit}\trefs/heads/${branch}\n`;
+    return execFileSync('git', ['-C', cwd, ...args], { encoding, stdio: ['ignore', 'pipe', 'pipe'] });
+  };
+  const run = (...args) => git(checkout, args);
+  const saveCommit = async message => {
+    await run('add', '--', 'fix.txt');
+    await run('-c', 'user.name=QA', '-c', 'user.email=qa@example.invalid', 'commit', '--no-gpg-sign', '-m', message);
+    return (await run('rev-parse', 'HEAD')).trim();
+  };
+  await run('init', '-b', branch);
+  await run('remote', 'add', remote, `https://github.com/${repository}.git`);
+  const path = join(checkout, 'fix.txt');
+  await writeFile(path, 'Base\n');
+  const head = await saveCommit('Base');
+  await run('switch', '-c', 'delivered');
+  await writeFile(path, 'Variante entregada\n');
+  const commit = await saveCommit('Variante de publicación');
+  await run('switch', branch);
+  await run('update-ref', `refs/remotes/${remote}/${branch}`, head);
+  await run('branch', '--set-upstream-to', `${remote}/${branch}`);
+  const contents = Buffer.from('Correctivo local\n');
+  await writeFile(path, contents);
+  const digest = value => createHash('sha256').update(value).digest('hex');
+  const workerCard = { cardId: '1'.repeat(24), entryActionId: '2'.repeat(24), pendingQaCommentId: '3'.repeat(24),
+    source: 'xgestion', kind: 'qa-correction', branch };
+  const identity = { ...workerCard, checkout, head, upstream: head, gitCommonDir: join(checkout, '.git'), remote, repository,
+    readOnly: false, jobId: 'recovered' };
+  const prepared = { ...identity, pin: digest(JSON.stringify(identity)) };
+  const receipt = { pin: prepared.pin, files: [{ path: 'fix.txt', change: ' M', sha256: digest(contents) }] };
+  const job = { card: workerCard, inLane: false, resource: checkout, prepared, receipt, phase: 'prepared' };
+  const snapshot = join(directory, 'snapshot.json'), buildRoot = join(directory, 'build');
+  const delivery = { snapshot, buildRoot, branch, owner: 'manual-qa', commit, cardId: workerCard.cardId,
+    entryActionId: workerCard.entryActionId, qaCommentId: workerCard.pendingQaCommentId };
+  await writeFile(snapshot, JSON.stringify({ kind: 'xsoft-build-worktree-v1', repoId: 'xgestion',
+    owner: delivery.owner, commit, branch, repoRoot: buildRoot, developmentRoot: join(directory, 'other-development') }));
+  const inspect = async () => ({ state: 'applied', result: { phase: 'prepared', receipt } });
+  const input = { job, delivery, archive, inspect, git };
+  assert.equal(await workers.archiveCompletedCheckout({ ...input, delivery: { ...delivery, qaCommentId: '4'.repeat(24) } }), null);
+  await writeFile(path, 'Cambio ajeno\n');
+  assert.equal(await workers.archiveCompletedCheckout(input), null);
+  assert.equal(await readFile(path, 'utf8'), 'Cambio ajeno\n');
+  await writeFile(path, contents);
+  const archived = await workers.archiveCompletedCheckout(input);
+  assert.equal(archived.deliveredCommit, commit);
+  assert.deepEqual(await readFile(join(archive, 'files', 'fix.txt')), contents);
+  assert.equal(await run('status', '--porcelain'), '');
+  assert.deepEqual(await workers.archiveCompletedCheckout(input), archived);
+});
+
 async function fixture(t, behavior = 'success', { loadQaPdf, loadQaImage, loadGifFrames,
   repository = 'xsoft/xgestion2', outputNext = 'Verificar el resultado.', changedFile = 'fix.txt',
   outputTests = [], requiresVisualApproval = false } = {}) {
@@ -242,7 +298,7 @@ test('parks only the tracked files from a closed partial correction with a recov
     if (op === 'status') return status;
     if (op === 'apply') { assert.equal(args.at(-1), join(archive, 'candidate.patch')); return ''; }
     if (op === 'restore') {
-      assert.deepEqual(args, ['--source=HEAD', '--worktree', '--', 'fix.java']);
+      assert.deepEqual(args, ['--source=HEAD', '--worktree', '--', ':(literal)fix.java']);
       ++restores;
       status = '';
       await writeFile(checkoutFile, 'contenido del HEAD');

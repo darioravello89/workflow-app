@@ -3,13 +3,14 @@ import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { openLiveJournal, workerId } from './live-journal.mjs';
 import { withRecoveryLease } from './recovery.mjs';
-import { readClosedXGestionDelivery } from './live-delivery.mjs';
+import { readXGestionDelivery } from './live-delivery.mjs';
 
 const waitFor = (phase, reason, next) => ({ phase, reason, next });
 const importing = 'adopting';
 const retained = new Set(['running', 'uncertain', 'prepared', importing]);
 const qaKinds = new Set(['qa-correction', 'qa-diagnostic']);
 const finishedDiagnosis = new Set(['blocked', 'diagnosed']);
+const queuePhases = new Set(['queued', 'waiting', 'retry_wait']);
 const workPhases = new Set(['prepared', 'approval_wait', ...finishedDiagnosis]);
 const approvalResults = new Set(['approval_pending', 'approval_approved', 'approval_changes', 'approval_blocked']);
 const approvalPhases = new Set(['approval_wait', 'approval_sending', ...approvalResults]);
@@ -234,18 +235,27 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
           prepared.pin !== receipt?.pin ||
           !isAbsolute(resource ?? '') || !isAbsolute(prepared.checkout ?? '') ||
           relative(resource, prepared.checkout) !== '') return false;
-      const delivery = readClosedXGestionDelivery(stateDir, card);
-      if (!delivery || (receipt.commit && receipt.commit !== delivery.commit)) return false;
+      const delivery = readXGestionDelivery(stateDir, card);
+      if (!delivery?.closed || (receipt.commit && receipt.commit !== delivery.commit)) return false;
       begin(job, async () => {
-        let confirmed = false;
-        try { confirmed = await worker.verifyCompletedDelivery(job, delivery); } catch { return; }
-        if (!confirmed) return;
+        const stillOwns = current => current && !current.inLane && current.phase === 'prepared' &&
+          current.resource === resource && current.prepared?.pin === prepared.pin;
+        const authorize = async () => !boardWarning && !authorityWarning && await verifyAuthority() &&
+          stillOwns(journal.get(job.id));
+        let confirmed;
+        try { confirmed = await worker.verifyCompletedDelivery(job, delivery, authorize); } catch { confirmed = false; }
         const current = journal.get(job.id);
-        if (!current || current.inLane || current.phase !== 'prepared' ||
-            current.resource !== resource || current.prepared?.pin !== prepared.pin) return;
+        if (!stillOwns(current)) return;
+        if (!confirmed) {
+          journal.recordBlock(job.id, 'delivery-blocked',
+            'La entrega cerró. Falta verificar el checkout reservado o resguardar la preparación local.', clock());
+          return;
+        }
         const { commit, branch, sha256, commentId, listId } = delivery;
-        save(current, { ...waitFor('delivered', null, 'QA debe verificar la entrega.'),
-          resource: null, receipt: { ...current.receipt, xgestionDelivery: { commit, branch, sha256, commentId, listId } } });
+        save(current, { ...waitFor('delivered', 'Entrega verificada y reserva de desarrollo liberada.',
+          'QA debe verificar la entrega.'), resource: null,
+          receipt: { ...current.receipt, xgestionDelivery: { commit, branch, sha256, commentId, listId },
+            ...(confirmed !== true && { archivedPreparation: confirmed }) } });
       });
       return true;
     }
@@ -452,8 +462,11 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
                   'Conciliar el commit y los recibos de este ingreso para continuar la entrega.'));
               }
             }
-            if (!job.inLane || !['queued', 'waiting', 'retry_wait'].includes(job.phase) || backoff) continue;
-            if (!eligible(job.card)) {
+            if (!job.inLane || !queuePhases.has(job.phase) || backoff) continue;
+            if (readXGestionDelivery(stateDir, job.card)) {
+              save(job, waitFor('waiting', 'Este ingreso ya tiene una entrega registrada en el diario.',
+                'Conciliar sus destinos y el pase a QA antes de considerar una nueva preparación.'));
+            } else if (!eligible(job.card)) {
               const qa = qaKinds.has(job.card.kind);
               save(job, waitFor('waiting', qa ? 'El movimiento desde QA está verificado. Falta un informe atribuible a este ingreso.' :
                 'Falta un historial de Trello que identifique este ingreso y su alcance.', qa

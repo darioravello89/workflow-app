@@ -57,6 +57,7 @@ test('una entrega cerrada por el operador libera la reserva histórica tras cote
   journal.close();
 
   let canReconcile = false;
+  const archivedPreparation = { archive: join(stateDir, 'archived-work'), deliveredCommit: commit };
   let checks = 0;
   const launched = [];
   await withLiveExecutor({
@@ -68,7 +69,7 @@ test('una entrega cerrada por el operador libera la reserva histórica tras cote
         assert.equal(proof.commit, commit);
         assert.equal(proof.commentId, qaCommentId);
         checks++;
-        return canReconcile;
+        return canReconcile ? archivedPreparation : false;
       },
       async prepare({ card: value }) { launched.push(value.cardId); return { checkout }; },
       async run() { return result; },
@@ -91,9 +92,32 @@ test('una entrega cerrada por el operador libera la reserva histórica tras cote
       assert.equal(prior.phase, 'delivered');
       assert.equal(prior.resource, null);
       assert.equal(prior.receipt.xgestionDelivery.commit, commit);
+      assert.deepEqual(prior.receipt.archivedPreparation, archivedPreparation);
       assert.deepEqual(launched, [next.cardId]);
     },
   });
+});
+
+test('un ingreso con una entrega en curso conserva su avance mientras otro checkout despacha', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-existing-delivery-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const owner = { ...card('1', 'release/189'), source: 'xgestion', pendingQaCommentId: 'e'.repeat(24) };
+  const independent = { ...card('2', 'release/190'), source: 'xgestion' };
+  const scope = { cardId: owner.cardId, entryActionId: owner.entryActionId, branch: owner.branch,
+    commit: 'a'.repeat(40), qaCommentId: owner.pendingQaCommentId, owner: 'manual-qa', qaListId: 'd'.repeat(24),
+    targets: { 'jar-drive': 'drive', 'jar-ftps': 'ftps' } };
+  await advanceLiveDelivery({ stateDir, scope, provider: { observe: async () => ({ state: 'unknown' }) } });
+  const launched = [];
+  await withLiveExecutor({ stateDir, verifyAuthority: async () => true,
+    routes: { [owner.branch]: { checkout: join(stateDir, '189') }, [independent.branch]: { checkout: join(stateDir, '190') } },
+    trello: { scan: async () => scan(owner, independent) },
+    worker: { prepare: async ({ route }) => route, async run({ card }) { launched.push(card.cardId); return result; } },
+    async action({ tick, read }) {
+      await tick();
+      assert.match(read().find(job => job.id === jobKey(owner)).reason, /entrega registrada/);
+    },
+  });
+  assert.deepEqual(launched, [independent.cardId]);
 });
 
 for (const operation of ['preparación', 'conciliación']) {
