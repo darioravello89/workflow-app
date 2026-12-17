@@ -5,7 +5,7 @@
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
     <AssemblyName>WorkflowApp</AssemblyName>
-    <Version>1.2.0</Version>
+    <Version>1.2.5</Version>
     <ApplicationIcon>Assets\WorkflowApp.ico</ApplicationIcon>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -14,5 +14,6 @@
     <Using Remove="System.Drawing;System.Windows.Forms" />
     <ProjectReference Include="..\WorkflowApp.Core\WorkflowApp.Core.csproj" />
     <Resource Include="Assets\WorkflowApp.ico" />
+    <Resource Include="Assets\WorkflowApp.Pending.ico" />
   </ItemGroup>
 </Project>

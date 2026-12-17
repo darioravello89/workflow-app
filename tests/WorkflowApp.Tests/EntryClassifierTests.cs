@@ -81,6 +81,22 @@ public class EntryClassifierTests
         Assert.Equal(EntryKind.QaCorrection, Classifier.Classify(Card, history).Kind);
     }
 
+    [Theory]
+    [InlineData(false, "qa_review", false)]
+    [InlineData(true, "qa", true)]
+    public void QaLaneWithoutManagedDeliveryDoesNotConfirmCompletion(bool publishedGuide, string step, bool complete)
+    {
+        TrelloAction[] history = [Event(1, "createCard", to: Dev),
+            Event(2, "commentCard", text: publishedGuide ? "QA Manual — Iteración 1" : "QA, confirmar versión"),
+            Event(3, "updateCard", Dev, Qa)];
+
+        var observation = Classifier.Classify(Card with { ListId = Qa }, history);
+
+        Assert.Equal(step, observation.OperationalStep);
+        Assert.Equal(complete, observation.FeedbackResolved);
+        Assert.Equal("QA", observation.Owner);
+    }
+
     private static TrelloAction Event(int step, string type, string? from = null, string? to = null, string? text = null) =>
         new($"action-{step}", Card.Id, type, DateTimeOffset.UnixEpoch.AddMinutes(step), from, to, text);
 }

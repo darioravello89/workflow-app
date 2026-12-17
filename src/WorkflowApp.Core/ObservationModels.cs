@@ -9,7 +9,7 @@ public sealed record CardObservation(
     EntryKind Kind, bool IsInLane, bool PreExisting, bool IsStale, string Phase, string Pending,
     string? Blocker, string? Owner, DateTimeOffset? VerifiedAt, IReadOnlyList<ObservationEvidence> Evidence,
     bool FeedbackResolved = false, DateTimeOffset? TrelloLastActivity = null, bool CoordinatorUncertain = false,
-    DateTimeOffset? PhaseStartedAt = null, DateTimeOffset? CycleOpenedAt = null);
+    DateTimeOffset? PhaseStartedAt = null, DateTimeOffset? CycleOpenedAt = null, string? OperationalStep = null);
 
 public sealed record PilotSnapshot(
     DateTimeOffset? LastVerifiedAt, string? Warning, IReadOnlyList<CardObservation> Cards,

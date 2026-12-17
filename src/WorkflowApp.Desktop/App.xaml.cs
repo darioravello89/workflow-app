@@ -31,6 +31,7 @@ public partial class App : WpfApplication
     private WinForms.NotifyIcon? _notificationIcon;
     private WinForms.ContextMenuStrip? _notificationMenu;
     private System.Drawing.Icon? _appIcon;
+    private System.Drawing.Icon? _pendingApprovalIcon;
     private CancellationTokenSource? _activationStop;
     private Task? _activationListener;
 
@@ -102,17 +103,22 @@ public partial class App : WpfApplication
         }
 
         var cache = new ObservationCache(Path.Combine(local, "observations.json"), options);
-        var service = new ObservationService(trello, new CoordinatorReader(options.CoordinatorRoot), options, cache, warning);
+        var progressReader = new LiveExecutorReader(Path.Combine(local, "live", "status.json"),
+            new CoordinatorReader(options.CoordinatorRoot));
+        var service = new ObservationService(trello, progressReader, options, cache, warning);
         _approvalHttp = new HttpClient(new HttpClientHandler { AllowAutoRedirect = false, UseCookies = false, UseProxy = false })
         {
             Timeout = TimeSpan.FromSeconds(20),
             MaxResponseContentBufferSize = 3 * 1024 * 1024
         };
-        _window = new MainWindow(service, options, new WorkflowApprovalClient(_approvalHttp), _statusPublisher, publisherWarning);
+        _window = new MainWindow(service, options,
+            new WorkflowApprovalClient(_approvalHttp, new WindowsCredential.ApprovalSessionStore()),
+            _statusPublisher, publisherWarning);
         MainWindow = _window;
         _window.Closing += Window_Closing;
         SessionEnding += (_, _) => _exiting = true;
         CreateTray(options.HasCredentials);
+        _window.ApprovalBadgeChanged += UpdateTrayApprovalBadge;
         _activationStop = new CancellationTokenSource();
         _activationListener = ListenForActivationAsync(activationPipe, _activationStop.Token);
         if (!startInTray)
@@ -128,12 +134,14 @@ public partial class App : WpfApplication
         _activationStop?.Cancel();
         _activationListener?.GetAwaiter().GetResult();
         _activationStop?.Dispose();
+        if (_window is not null) _window.ApprovalBadgeChanged -= UpdateTrayApprovalBadge;
         if (_notificationIcon is not null)
         {
             _notificationIcon.Visible = false;
             _notificationIcon.Dispose();
         }
         _notificationMenu?.Dispose();
+        _pendingApprovalIcon?.Dispose();
         _appIcon?.Dispose();
         if (_statusPublisher is not null) _statusPublisher.DisposeAsync().AsTask().GetAwaiter().GetResult();
         _statusHttp?.Dispose();
@@ -153,10 +161,8 @@ public partial class App : WpfApplication
 
     private void CreateTray(bool canRefresh)
     {
-        var iconUri = new Uri("pack://application:,,,/Assets/WorkflowApp.ico", UriKind.Absolute);
-        using var iconStream = GetResourceStream(iconUri).Stream;
-        using var resourceIcon = new System.Drawing.Icon(iconStream);
-        _appIcon = (System.Drawing.Icon)resourceIcon.Clone();
+        _appIcon = LoadTrayIcon("WorkflowApp.ico");
+        _pendingApprovalIcon = LoadTrayIcon("WorkflowApp.Pending.ico");
 
         _notificationMenu = new WinForms.ContextMenuStrip { ShowImageMargin = false };
         _notificationMenu.Items.Add("Abrir Workflow App", null, (_, _) => OpenWindow());
@@ -176,6 +182,25 @@ public partial class App : WpfApplication
         {
             if (args.Button == WinForms.MouseButtons.Left) OpenWindow();
         };
+    }
+
+    private static System.Drawing.Icon LoadTrayIcon(string fileName)
+    {
+        var uri = new Uri($"pack://application:,,,/WorkflowApp;component/Assets/{fileName}", UriKind.Absolute);
+        using var stream = GetResourceStream(uri).Stream;
+        using var icon = new System.Drawing.Icon(stream);
+        return (System.Drawing.Icon)icon.Clone();
+    }
+
+    private void UpdateTrayApprovalBadge(int? pending, string label)
+    {
+        if (_exiting || _notificationIcon is not { } tray) return;
+        var image = pending > 0 ? _pendingApprovalIcon : _appIcon;
+        if (!ReferenceEquals(tray.Icon, image)) tray.Icon = image;
+
+        var status = label == "Ingresá" ? "Iniciá sesión en XPortal" : $"Aprobaciones: {label}";
+        var tooltip = $"Workflow App · {status}";
+        if (tray.Text != tooltip) tray.Text = tooltip;
     }
 
     private void Window_Closing(object? sender, CancelEventArgs e)

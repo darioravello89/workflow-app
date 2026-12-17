@@ -6,23 +6,31 @@ namespace WorkflowApp.Core;
 public interface ICoordinatorReader
 {
     Task<CoordinatorReading> ReadAsync(string cardId, DateTimeOffset? enteredAt, CancellationToken ct);
+
+    Task<CoordinatorReading> ReadAsync(string cardId, DateTimeOffset? enteredAt, string? entryActionId, CancellationToken ct) =>
+        ReadAsync(cardId, enteredAt, ct);
 }
 
 public sealed record CoordinatorReading(
     string? Phase, string? Pending, string? Blocker, string? Owner, DateTimeOffset? At,
     IReadOnlyList<ObservationEvidence> Evidence, bool IsUncertain = false,
-    DateTimeOffset? PhaseStartedAt = null, DateTimeOffset? CycleOpenedAt = null);
+    DateTimeOffset? PhaseStartedAt = null, DateTimeOffset? CycleOpenedAt = null, string? OperationalStep = null);
 
 public sealed class CoordinatorReader(string? workflowRoot) : ICoordinatorReader
 {
     private const int MaxCheckpointBytes = 48 * 1024 * 1024;
     private const int MaxReceiptBytes = 12 * 1024 * 1024;
+    private const int MaxIntakeBytes = 1024 * 1024;
+    private static readonly TimeSpan IntakeMaxAge = TimeSpan.FromMinutes(5);
     private const string Coordinator = "Coordinador actual";
     private const string Source = "Checkpoints del coordinador";
     private readonly SemaphoreSlim _gate = new(1, 1);
     private Snapshot? _snapshot;
 
-    public async Task<CoordinatorReading> ReadAsync(string cardId, DateTimeOffset? enteredAt, CancellationToken ct)
+    public Task<CoordinatorReading> ReadAsync(string cardId, DateTimeOffset? enteredAt, CancellationToken ct) =>
+        ReadAsync(cardId, enteredAt, null, ct);
+
+    public async Task<CoordinatorReading> ReadAsync(string cardId, DateTimeOffset? enteredAt, string? entryActionId, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(workflowRoot))
             return Uncertain("Falta configurar la lectura de los checkpoints locales.");
@@ -32,13 +40,14 @@ public sealed class CoordinatorReader(string? workflowRoot) : ICoordinatorReader
         {
             var root = Path.GetFullPath(workflowRoot);
             var snapshot = await ReadSnapshotAsync(root, ct);
-            var primary = Select(snapshot.Primary, cardId, enteredAt);
-            var mirror = Select(snapshot.Mirror, cardId, enteredAt);
+            var primary = Select(snapshot.Primary, cardId, enteredAt, entryActionId);
+            var mirror = Select(snapshot.Mirror, cardId, enteredAt, entryActionId);
 
             if (primary != mirror)
                 return Uncertain("Los dos checkpoints difieren para esta entrada. Hace falta una nueva lectura.");
             if (primary is null)
-                return Uncertain("Los checkpoints aún no tienen una etapa atribuible a esta entrada de Trello.");
+                return await ReadIntakeAsync(root, cardId, enteredAt, entryActionId, ct)
+                    ?? Uncertain("Los checkpoints aún no tienen una etapa atribuible a esta entrada de Trello.");
 
             var evidence = new List<ObservationEvidence> { new(Source, primary.Summary, primary.At) };
             if (primary.Receipt is not null)
@@ -52,7 +61,8 @@ public sealed class CoordinatorReader(string? workflowRoot) : ICoordinatorReader
             }
             return new(primary.Phase, primary.Pending, primary.Blocker, primary.Owner, primary.At, evidence, primary.IsUncertain,
                 PhaseStartedAt: primary.IsUncertain ? null : primary.PhaseStartedAt,
-                CycleOpenedAt: primary.IsUncertain ? null : primary.CycleOpenedAt);
+                CycleOpenedAt: primary.IsUncertain ? null : primary.CycleOpenedAt,
+                OperationalStep: primary.IsUncertain ? null : primary.OperationalStep);
         }
         catch (Exception ex) when (IsReadFailure(ex))
         {
@@ -62,6 +72,98 @@ public sealed class CoordinatorReader(string? workflowRoot) : ICoordinatorReader
         {
             _gate.Release();
         }
+    }
+
+    private static async Task<CoordinatorReading?> ReadIntakeAsync(string root, string cardId, DateTimeOffset? enteredAt,
+        string? entryActionId, CancellationToken ct)
+    {
+        if (enteredAt is null || !IsTrelloId(cardId) || !IsTrelloId(entryActionId))
+            return null;
+
+        try
+        {
+            var path = CheckedPath(root, Path.Combine(root, "local-coordinator", "intake-latest.json"));
+            var stamp = GetStamp(path);
+            var intake = await ReadJsonAsync(path, MaxIntakeBytes, ct);
+            var now = DateTimeOffset.UtcNow;
+            if (stamp != GetStamp(path) || Number(intake, "schemaVersion") != 1 ||
+                Date(intake, "observedAt") is not { } observedAt || observedAt < enteredAt ||
+                observedAt < now - IntakeMaxAge || observedAt > now)
+                return null;
+
+            var matches = Items(Get(intake, "cards"))
+                .Where(row => String(row, "cardId") == cardId && String(row, "entryActionId") == entryActionId)
+                .Take(2).ToArray();
+            if (matches.Length != 1)
+                return null;
+
+            var card = matches[0];
+            var cardObservedAt = Date(card, "observedAt");
+            if (cardObservedAt is null && Get(card, "observedAt").ValueKind != JsonValueKind.Undefined)
+                return null;
+            var at = cardObservedAt ?? observedAt;
+            var owner = IntakeText(card, "owner", 80);
+            var nextAction = IntakeText(card, "nextAction", 400);
+            if (at < enteredAt || at > observedAt || owner is null || nextAction is null)
+                return null;
+
+            var status = String(card, "status");
+            var reason = IntakeText(card, "reason", 500);
+            if (status == "pending" &&
+                await ReadDispatchBlockAsync(root, cardId, entryActionId, enteredAt.Value, ct) is { } blockedAt)
+            {
+                const string blocker = "El coordinador debe verificar cómo terminó una ejecución anterior antes de iniciar esta tarjeta.";
+                return new("Ingreso bloqueado", "Conciliar el envío anterior y asignar este ingreso.", blocker, Coordinator, blockedAt,
+                    [new ObservationEvidence("Admisión del coordinador", reason ?? "En cola", at),
+                     new ObservationEvidence("Supervisor del coordinador", blocker, blockedAt)]);
+            }
+
+            var phase = status switch
+            {
+                "blocked" when reason is not null => "Ingreso bloqueado",
+                "pending" => "En cola",
+                "dispatched" => "Derivación por confirmar",
+                "recorded" => "Admisión registrada",
+                _ => null
+            };
+            return phase is null ? null : new(phase, nextAction, status == "blocked" ? reason : null, owner, at,
+                [new ObservationEvidence("Admisión del coordinador", reason ?? phase, at)]);
+        }
+        catch (Exception ex) when (IsReadFailure(ex))
+        {
+            return null;
+        }
+    }
+
+    private static async Task<DateTimeOffset?> ReadDispatchBlockAsync(string root, string cardId, string? entryActionId,
+        DateTimeOffset enteredAt, CancellationToken ct)
+    {
+        try
+        {
+            var path = CheckedPath(root, Path.Combine(root, "local-coordinator", "state.json"));
+            var stamp = GetStamp(path);
+            var state = await ReadJsonAsync(path, MaxIntakeBytes, ct);
+            var now = DateTimeOffset.UtcNow;
+            if (stamp != GetStamp(path) || Number(state, "schemaVersion") != 1 ||
+                !IsTrue(state, "nativeDispatchUncertain") || Date(state, "heartbeatAt") is not { } heartbeat ||
+                heartbeat < enteredAt || heartbeat < now - IntakeMaxAge || heartbeat > now)
+                return null;
+
+            return Items(Get(state, "pending")).Any(item =>
+                String(item, "cardId") == cardId && String(item, "entryActionId") == entryActionId) ? heartbeat : null;
+        }
+        catch (Exception ex) when (IsReadFailure(ex))
+        {
+            return null;
+        }
+    }
+
+    private static bool IsTrelloId(string? value) => value is { Length: 24 } && value.All(Uri.IsHexDigit);
+
+    private static string? IntakeText(JsonElement row, string property, int maximum)
+    {
+        var value = String(row, property)?.Trim();
+        return value is { Length: > 0 } && value.Length <= maximum && !value.Any(char.IsControl) ? value : null;
     }
 
     private async Task<Snapshot> ReadSnapshotAsync(string root, CancellationToken ct)
@@ -85,7 +187,7 @@ public sealed class CoordinatorReader(string? workflowRoot) : ICoordinatorReader
         throw new IOException("Checkpoint changed during read.");
     }
 
-    private static Candidate? Select(JsonElement root, string cardId, DateTimeOffset? enteredAt)
+    private static Candidate? Select(JsonElement root, string cardId, DateTimeOffset? enteredAt, string? entryActionId)
     {
         var monitor = Get(root, "lastDirectMonitor");
         var cycle = Get(monitor, "deliveryCycle");
@@ -96,11 +198,69 @@ public sealed class CoordinatorReader(string? workflowRoot) : ICoordinatorReader
         var cardLink = String(link, "cardId") == cardId ? link : default;
 
         // A pre-existing thread or approval does not establish progress on a later Trello entry.
-        return new[] { active, FromMobile(cardLink, enteredAt), FromSourceIntegration(cardLink, enteredAt),
-                FromQueue(cycle, cardId, enteredAt), completed }
+        return new[] { FromOwnedStage(owner, cardId, enteredAt, entryActionId), active,
+                FromMobile(cardLink, enteredAt), FromSourceIntegration(cardLink, enteredAt),
+                FromQueue(cycle, cardId, enteredAt), completed,
+                FromAssignedDevelopment(Get(Get(monitor, "intakeOutcomes"), cardId), link, cardId, enteredAt, entryActionId) }
             .OfType<Candidate>()
             .OrderByDescending(candidate => candidate.At)
             .FirstOrDefault();
+    }
+
+    private static Candidate? FromOwnedStage(JsonElement owner, string cardId, DateTimeOffset? entry, string? actionId)
+    {
+        var recordedAction = String(owner, "entryActionId");
+        var ownerStartedAt = Date(owner, "startedAt");
+        var phaseStartedAt = Date(owner, "phaseStartedAt");
+        var observedAt = Latest(phaseStartedAt, ownerStartedAt);
+        if (entry is null || !BelongsToEntry(observedAt, entry) || String(owner, "cardId") != cardId ||
+            (recordedAction is not null && recordedAction != actionId))
+            return null;
+
+        (string Phase, string Pending, string Step)? stage = String(owner, "phase") switch
+        {
+            "developing" => ("Desarrollo", "Completar los cambios de la tarjeta.", "developing"),
+            "preparing_tests" => ("Preparación de pruebas", "Completar las pruebas del cambio.", "preparing_tests"),
+            "validating" or "running_tests" => ("Ejecución de pruebas", "Verificar los resultados de las pruebas.", "running_tests"),
+            "fat_running" => ("Generación del FAT JAR", "Esperar el resultado de la validación y del generador local.", "fat_pipeline"),
+            "building" or "packaging" => ("Compilación", "Verificar que el artefacto esté listo y conservar su recibo.", "building"),
+            "publishing" or "drive_running" or "drive_publishing" or "ftps_running" or "ftps_publishing" or "deploying" =>
+                ("Publicación", "Verificar los destinos y preparar el pase a QA.", "publishing"),
+            _ => null
+        };
+        if (stage is not { } recorded || (recorded.Step is not ("developing" or "preparing_tests") &&
+            (String(owner, "commit") is not { Length: 40 } commit || !commit.All(Uri.IsHexDigit))))
+            return null;
+
+        // The owner can retain the FAT start timestamp while the same delivery publishes its artifact.
+        var stageStart = phaseStartedAt ?? (recorded.Step == "fat_pipeline" ? ownerStartedAt : null);
+        return new(recorded.Phase, recorded.Pending, null, recorded.Step is "developing" or "preparing_tests" ? "Desarrollo" : Coordinator,
+            observedAt, "Los checkpoints registran esta etapa para la tarjeta.",
+            PhaseStartedAt: BelongsToEntry(stageStart, entry) ? stageStart : null,
+            OperationalStep: recorded.Step);
+    }
+
+    private static Candidate? FromAssignedDevelopment(JsonElement outcome, JsonElement link, string cardId,
+        DateTimeOffset? entry, string? actionId)
+    {
+        var at = Date(outcome, "observedAt");
+        var handoff = Get(link, "intakeHandoff");
+        var fingerprint = String(outcome, "intakeFingerprint");
+        var thread = String(outcome, "threadId");
+        var turn = String(outcome, "turnId");
+        var pending = IntakeText(outcome, "nextAction", 400);
+        if (entry is null || !BelongsToEntry(at, entry) || !IsTrelloId(actionId) ||
+            String(outcome, "cardId") != cardId || String(outcome, "status") != "dispatched" ||
+            String(outcome, "entryActionId") != actionId || String(handoff, "entryActionId") != actionId ||
+            fingerprint is not { Length: 64 } || !fingerprint.All(Uri.IsHexDigit) ||
+            String(handoff, "intakeFingerprint") != fingerprint || !Guid.TryParse(thread, out _) ||
+            String(link, "threadId") != thread || String(handoff, "threadId") != thread ||
+            !Guid.TryParse(turn, out _) || String(handoff, "turnId") != turn || pending is null)
+            return null;
+
+        return new("Desarrollo asignado", pending, null, "Desarrollo", at,
+            "Los checkpoints confirman que la implementación se asignó al chat de la tarjeta.",
+            OperationalStep: "developing");
     }
 
     private static Candidate? FromSourceIntegration(JsonElement cardLink, DateTimeOffset? entry)
@@ -131,7 +291,8 @@ public sealed class CoordinatorReader(string? workflowRoot) : ICoordinatorReader
         var qaReleasedAt = Date(cycle, "qaReleasedAt");
         var openedAt = Date(cycle, "openedAt");
         var actualOwner = String(owner, "cardId") == cardId && String(owner, "cycleId") == cycleId ? owner : default;
-        var nativeStartedAt = Date(Get(actualOwner, "nativeValidation"), "startedAt");
+        var nativeValidation = Get(actualOwner, "nativeValidation");
+        var nativeStartedAt = Date(nativeValidation, "startedAt");
         var at = active ? Latest(openedAt, qaReleasedAt, nativeStartedAt)
             : Latest(qaReleasedAt, Date(cycle, "completedAt"));
         if (!BelongsToEntry(at, entry) || active && !BelongsToEntry(openedAt, entry))
@@ -139,16 +300,23 @@ public sealed class CoordinatorReader(string? workflowRoot) : ICoordinatorReader
 
         var phase = String(cycle, "phase");
         var uncertain = entry is null;
+        // The launcher can start before the coordinator writes the cycle checkpoint.
+        var nativeCommit = String(nativeValidation, "commit");
+        var verifiedEarlyLaunch = entry is not null && BelongsToEntry(nativeStartedAt, entry) &&
+            String(nativeValidation, "owner") == cycleId && Number(nativeValidation, "pid") is > 0 &&
+            nativeCommit is { Length: 40 } && nativeCommit.All(Uri.IsHexDigit) && nativeCommit == String(actualOwner, "commit");
         Candidate candidate = phase switch
         {
             "developing" when active => new("Desarrollo en tanda", "Completar los cambios y las pruebas focales.", null,
                 Coordinator, at, "La tarjeta integra una tanda de desarrollo.", IsUncertain: uncertain,
-                PhaseStartedAt: openedAt),
+                PhaseStartedAt: openedAt, OperationalStep: "developing"),
             "validating" when active => new("Validación de la tanda", "Verificar el resultado de la validación y el artefacto aplicable.", null,
                 Coordinator, at, "La última etapa registrada para esta tarjeta es validación.", IsUncertain: uncertain,
-                PhaseStartedAt: BelongsToEntry(nativeStartedAt, openedAt) ? nativeStartedAt : null),
+                PhaseStartedAt: BelongsToEntry(nativeStartedAt, openedAt) || verifiedEarlyLaunch ? nativeStartedAt : null,
+                OperationalStep: verifiedEarlyLaunch ? "running_tests" : null),
             "publishing" when active => new("Publicación de la tanda", "Verificar los destinos y publicar la guía de QA.", null,
-                Coordinator, at, "La última etapa registrada para esta tarjeta es publicación.", IsUncertain: uncertain),
+                Coordinator, at, "La última etapa registrada para esta tarjeta es publicación.", IsUncertain: uncertain,
+                OperationalStep: "publishing"),
             "post-qa-installer" when active => FromQaClosure(cycle, cardId, at, uncertain, installer: true),
             "delivered" when !active => FromQaClosure(cycle, cardId, at, uncertain, installer: false),
             _ => new(null, "Conciliar la etapa registrada.", "El checkpoint contiene una etapa que el piloto no reconoce.",
@@ -365,7 +533,7 @@ public sealed class CoordinatorReader(string? workflowRoot) : ICoordinatorReader
 
     private sealed record Candidate(string? Phase, string Pending, string? Blocker, string Owner, DateTimeOffset? At,
         string Summary, ReceiptIdentity? Receipt = null, bool IsUncertain = false,
-        DateTimeOffset? PhaseStartedAt = null, DateTimeOffset? CycleOpenedAt = null);
+        DateTimeOffset? PhaseStartedAt = null, DateTimeOffset? CycleOpenedAt = null, string? OperationalStep = null);
 
     private sealed record ReceiptProof(bool Verified, string Summary, DateTimeOffset? At = null, Candidate? Changes = null);
     private sealed record Stamp(long Length, DateTime LastWriteUtc);

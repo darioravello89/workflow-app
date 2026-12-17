@@ -1,6 +1,6 @@
 # Workflow App
 
-Workflow App observa las tareas de WORKFLOW XSoft en Windows y permite responder en la bandeja compartida con XPortal. Cruza los ingresos y devoluciones de Trello con checkpoints y recibos del coordinador instalado. El coordinador sigue a cargo del trabajo y las entregas.
+Workflow App observa las tareas de WORKFLOW XSoft en Windows y permite responder en la bandeja compartida con XPortal. Cruza los ingresos y devoluciones de Trello con los recibos existentes y con el diario del ejecutor local, cuando está instalado. El alcance de preparación y las condiciones de entrega están en [la guía de migración](docs/migration.md).
 
 ## Preparar la lectura
 
@@ -34,11 +34,21 @@ Para el ensayo con checkpoints ya capturados, usá la misma estructura de direct
 
 ## Aprobar revisiones
 
-1. En Windows, abrí **Aprobaciones** e ingresá con tu cuenta de XPortal habilitada para el Área CTO. El botón muestra el total de pendientes a partir de la lectura de la bandeja. La sesión queda en la memoria de Workflow App y podés cerrarla desde la bandeja.
+1. En Windows, abrí **Aprobaciones** e ingresá una vez con tu cuenta de XPortal habilitada para el Área CTO. Workflow App guarda el token de renovación en el Administrador de credenciales de Windows y consulta el total al abrir y en segundo plano. **Por verificar** indica que la app no pudo acreditar el número. Podés cerrar la sesión desde la bandeja para quitarla de esta PC.
 2. En **Pendientes**, abrí una consulta. Revisá la propuesta, la revisión y las imágenes del prototipo cuando estén adjuntas. Elegí **Aprobar esta revisión** o **Pedir cambios**. Para pedir cambios, indicá qué querés modificar.
 3. Abrí **Historial** para verificar la respuesta. En el teléfono, usá **XPortal → Área CTO → WORKFLOW** para ver la misma bandeja. Si cambia la revisión o el envío queda incierto, actualizá la consulta antes de responder otra vez.
 
-En el panel de tarjetas, el distintivo resume si la tarea está en proceso, en espera, pausada o entregada a QA. El detalle muestra quién actúa y la duración acreditada por los checkpoints. Cuando sólo está registrada la hora de apertura de la tanda o de ingreso, muestra ese tiempo con su etiqueta.
+El panel de tarjetas distingue **Desarrollo**, **Testing**, **Testing QA**, **Compilando**, **Desplegando**, **En QA**, las esperas y los bloqueos con badges de color. El porcentaje cuenta los pasos acreditados de la iteración, desde el ingreso hasta el pase a QA. La barra no estima el tiempo restante ni el avance interno de una prueba o compilación. El detalle muestra los pasos verificados, quién debe actuar y la duración que acreditan los checkpoints. Si la lectura no permite verificar el avance, el panel deja el porcentaje sin confirmar.
+
+Si todavía no hay una etapa en los checkpoints, Windows muestra el estado reciente de admisión del supervisor para el ingreso exacto de Trello. **En cola** y **Derivación por confirmar** indican que falta asignar o verificar el trabajo. **Ingreso bloqueado** muestra el motivo y quién debe actuar. Una vuelta posterior de la misma tarjeta exige una nueva lectura para ese movimiento.
+
+## Seguimiento en Codex
+
+El observador de la barra lateral usa el diario local para vincular cada tarjeta activa con su chat de Codex. Reutiliza un chat local si encuentra una coincidencia inequívoca por número de ticket. Al completar la entrega verificada, incluido el instalador LTS cuando corresponde, retira el fijado que registró para esa tarjeta.
+
+La proyección requiere que Codex para Windows esté abierto. Si la barra lateral no responde, el observador conserva sus recibos para retomar en la próxima lectura. La cola y las entregas las sigue ejecutando Workflow App.
+
+Instalá el observador con `scripts/Install-WorkflowSidebar.ps1 -CallerThreadId <id-del-chat-Workflow-App>`. El parámetro identifica el chat local desde el que se administra el seguimiento. Usá `-CheckOnly` para verificar el paquete sin programar la tarea. En Windows, el observador arranca con la sesión y revisa la barra lateral cada dos minutos.
 
 ## Reemplazo
 

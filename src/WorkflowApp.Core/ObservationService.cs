@@ -188,7 +188,7 @@ public sealed class ObservationService(ITrelloSource? trello, ICoordinatorReader
 
     private async Task<CardObservation> WithCoordinatorAsync(CardObservation card, CancellationToken ct)
     {
-        var reading = await coordinator.ReadAsync(card.CardId, card.EnteredAt, ct).ConfigureAwait(false);
+        var reading = await coordinator.ReadAsync(card.CardId, card.EnteredAt, card.AdmissionId, ct).ConfigureAwait(false);
         return card with
         {
             Phase = reading.Phase ?? (card.IsInLane && reading.IsUncertain
@@ -198,7 +198,8 @@ public sealed class ObservationService(ITrelloSource? trello, ICoordinatorReader
             Evidence = card.Evidence.Concat(reading.Evidence).ToArray(),
             CoordinatorUncertain = reading.IsUncertain && reading.Phase is not null,
             PhaseStartedAt = reading.IsUncertain ? null : reading.PhaseStartedAt,
-            CycleOpenedAt = reading.IsUncertain ? null : reading.CycleOpenedAt
+            CycleOpenedAt = reading.IsUncertain ? null : reading.CycleOpenedAt,
+            OperationalStep = reading.IsUncertain ? null : reading.OperationalStep
         };
     }
 

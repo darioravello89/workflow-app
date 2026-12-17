@@ -64,17 +64,19 @@ public sealed partial class EntryClassifier(string laneId, IEnumerable<string> q
         var result = new CardObservation(card.Id, card.Name, card.ShortLink, entry.Id, entry.At, kind,
             inLane && latestAdmission == index, false, false, "", "", null, null, null,
             evidence, subsequentQa is not null, card.LastActivity);
-        return WithTrelloStatus(result);
+        return WithTrelloStatus(result, inQa: !asOfEntry && latestAdmission == index && !card.Closed && _qaLanes.Contains(card.ListId));
     }
 
     public static CardObservation Incomplete(TrelloCard card, bool inLane) => WithTrelloStatus(
         new CardObservation(card.Id, card.Name, card.ShortLink, $"observed:{card.Id}", null, EntryKind.NeedsReview,
             inLane, false, false, "", "", null, null, null, [], TrelloLastActivity: card.LastActivity));
 
-    public static CardObservation WithTrelloStatus(CardObservation result)
+    public static CardObservation WithTrelloStatus(CardObservation result, bool inQa = false)
     {
-        var phase = result.IsInLane ? "Desarrollo" : result.FeedbackResolved ? "Pase a QA verificado" : "Fuera de Desarrollo";
-        var pending = result.FeedbackResolved && !result.IsInLane ? "La entrega posterior consta en Trello." : result.Kind switch
+        var phase = result.IsInLane ? "Desarrollo" : result.FeedbackResolved ? "Pase a QA verificado" :
+            inQa ? "En QA" : "Fuera de Desarrollo";
+        var pending = result.FeedbackResolved && !result.IsInLane ? "La entrega posterior consta en Trello." :
+            inQa ? "Revisar el siguiente paso registrado en la tarjeta." : result.Kind switch
         {
             EntryKind.FirstIteration => "Verificar el estado de la propuesta inicial.",
             EntryKind.QaCorrection => "Verificar el avance de la devolución de QA.",
@@ -83,7 +85,8 @@ public sealed partial class EntryClassifier(string laneId, IEnumerable<string> q
         };
         return result with
         {
-            Phase = phase, Pending = pending, Blocker = null, Owner = null, CoordinatorUncertain = false,
+            Phase = phase, Pending = pending, Blocker = null, Owner = inQa ? "QA" : null, CoordinatorUncertain = false,
+            OperationalStep = !result.IsInLane && result.FeedbackResolved ? "qa" : inQa ? "qa_review" : null,
             Evidence = result.Evidence.Where(item => item.Source == "Trello").ToArray()
         };
     }

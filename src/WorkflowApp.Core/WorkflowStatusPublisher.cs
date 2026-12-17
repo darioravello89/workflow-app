@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Threading.Channels;
 
 namespace WorkflowApp.Core;
@@ -171,7 +172,7 @@ public sealed class WorkflowStatusPublisher : IAsyncDisposable
             _ => "unknown"
         };
         var stage = StageFor(card);
-        var coordinatorAt = card.Evidence.Where(item => item.Source is "Checkpoints del coordinador" or "Recibo local")
+        var coordinatorAt = card.Evidence.Where(item => item.Source is "Checkpoints del coordinador" or "Recibo local" or "Ejecutor de Workflow App")
             .MaxBy(item => item.At)?.At;
         var verifiedAt = card.CoordinatorUncertain ? null : stage.Owner is null ? card.VerifiedAt : coordinatorAt;
         return new(card.CardId.ToLowerInvariant(), card.ShortLink, IsCardId(card.AdmissionId) ? card.AdmissionId.ToLowerInvariant() : null,
@@ -187,6 +188,31 @@ public sealed class WorkflowStatusPublisher : IAsyncDisposable
 
         return card.Phase switch
         {
+            "Diagnóstico de QA" => new("Diagnóstico de QA", "Verificar la devolución y el correctivo en curso.", "Workflow App"),
+            "Desarrollo local" => new("Desarrollo local", "Preparar y verificar el correctivo.", "Workflow App"),
+            "Verificación de entrega" => new("Verificando entrega", "Verificar el plan y sus recibos.", "Workflow App"),
+            "Compilación de entrega" => new("Compilando", "Verificar los tests y el archivo generado.", "Workflow App"),
+            "Correctivo local preparado" when card.Blocker == "Falta la revisión de Drive en Chrome Dario." =>
+                new("Bloqueada · Drive", "Subir la revisión sellada y verificar su descarga.", "Workflow App",
+                    "Falta la revisión de Drive en Chrome Dario."),
+            "Correctivo local preparado" when card.Blocker == "Falta un JAR sellado para este commit." =>
+                new("Bloqueada · Compilación", "Verificar la compilación y su recibo.", "Workflow App",
+                    "Falta un JAR sellado para este commit."),
+            "Correctivo local preparado" when card.Blocker == "Falta verificar el plan de entrega de esta tarjeta." =>
+                new("Bloqueada · Entrega", "Registrar el commit, los destinos y el pase a QA de esta revisión.", "Workflow App",
+                    "Falta verificar el plan de entrega de esta tarjeta."),
+            "Correctivo local preparado" when card.Blocker is not null =>
+                new("Bloqueada · Entrega", "Conciliar los recibos de esta revisión.", "Workflow App",
+                    "Falta verificar esta entrega."),
+            "Correctivo local preparado" => new("Listo para validar", "Verificar la preparación de esta revisión.", "Workflow App"),
+            "Enviando propuesta" => new("Enviando propuesta", "Verificar la publicación en la bandeja móvil.", "Workflow App"),
+            "Propuesta aprobada" => new("Propuesta aprobada", "Preparar la implementación de la revisión aprobada.", "Workflow App"),
+            "Cambios solicitados" => new("Cambios solicitados", "Preparar una nueva revisión de la propuesta.", "Workflow App"),
+            "Propuesta local preparada" when card.Blocker == "Falta un prototipo verificado para publicar la propuesta." =>
+                new("Bloqueada · Revisión", "Adjuntar el prototipo a esta revisión.", "Workflow App",
+                    "Falta un prototipo verificado para publicar la propuesta."),
+            "Propuesta local preparada" => new("Bloqueada · Revisión", "Verificar la publicación de la propuesta.", "Workflow App",
+                "No se pudo verificar la propuesta en la bandeja móvil."),
             "Desarrollo en tanda" => new("Desarrollo en tanda", "Completar los cambios y las pruebas focales.", coordinator),
             "Validación de la tanda" => new("Validación de la tanda", "Verificar la validación y el artefacto aplicable.", coordinator),
             "Publicación de la tanda" => new("Publicación de la tanda", "Verificar los destinos y publicar la guía de QA.", coordinator),
@@ -198,10 +224,14 @@ public sealed class WorkflowStatusPublisher : IAsyncDisposable
             "Cierre de tanda registrado" => new("Cierre de tanda registrado", "Conciliar la entrega y el pase a QA.", coordinator),
             "Consulta móvil registrada" => new("Consulta móvil registrada", "Conciliar la revisión vigente en la bandeja móvil.", coordinator),
             "Respuesta móvil pendiente" => new("Respuesta móvil pendiente", "Responder en la bandeja móvil.", "Operador",
-                "La revisión espera respuesta del operador."),
+                card.Blocker is null ? null : "La revisión espera respuesta del operador."),
             "Respuesta móvil registrada" => new("Respuesta móvil registrada", "Conciliar la respuesta antes de continuar.", coordinator),
             "Pausa registrada" => new("Pausa registrada", "Esperar la reanudación autorizada.", "Operador",
                 "Pausa explícita de esta tarjeta."),
+            "Ingreso bloqueado" when card.Blocker is { } blocker &&
+                Regex.IsMatch(blocker, @"\AEl checkout de esta rama está reservado por (la tarjeta #[0-9]{4,9}|otra tarjeta)\.\z") =>
+                new("Bloqueada · Reserva de rama", "Workflow App vuelve a comprobar automáticamente si la rama quedó libre.",
+                    "Workflow App", blocker),
             "En cola" => new("En cola", "Verificar si puede entrar en la próxima tanda.", coordinator),
             "Desarrollo · avance por confirmar" => new("Desarrollo · avance por confirmar",
                 "Conciliar el avance con el coordinador.", coordinator),

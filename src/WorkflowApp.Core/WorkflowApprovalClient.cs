@@ -21,7 +21,14 @@ public sealed class WorkflowApprovalException(string message, HttpStatusCode? st
     public HttpStatusCode? Status { get; } = status;
 }
 
-public sealed class WorkflowApprovalClient(HttpClient http)
+public interface IWorkflowApprovalSessionStore
+{
+    string? Read();
+    void Save(string refreshToken);
+    void Clear();
+}
+
+public sealed class WorkflowApprovalClient(HttpClient http, IWorkflowApprovalSessionStore? sessionStore = null)
 {
     // The approvals window serializes operations on this in-memory session.
     private static readonly Uri Api = new("https://backend.xsoft-sistemas.com/api/mobile/v1/");
@@ -45,18 +52,10 @@ public sealed class WorkflowApprovalClient(HttpClient http)
         try
         {
             var login = await SendAsync<Session>(HttpMethod.Post, "auth/login",
-                new { username, password, remember = false }, null, cancellationToken);
+                new { username, password, remember = sessionStore is not null }, null, cancellationToken);
             SetSession(login);
-            var scope = await GetAsync<Scope>("bootstrap", cancellationToken);
-            if (scope.ActiveCompany?.Id != ReviewCompany && scope.Companies?.Any(company => company.Id == ReviewCompany) == true)
-            {
-                var selected = await SendAsync<Session>(HttpMethod.Post, "session/company",
-                    new { companyId = ReviewCompany }, _accessToken, cancellationToken);
-                _accessToken = ValidateToken(selected.AccessToken);
-                scope = await GetAsync<Scope>("bootstrap", cancellationToken);
-            }
-            if (scope.ActiveCompany?.Id != ReviewCompany || scope.Capabilities?.Contains("workflow.review") != true)
-                throw new WorkflowApprovalException("Esta sesión no tiene acceso al Área CTO de XSoft.", HttpStatusCode.Forbidden);
+            await VerifyReviewScopeAsync(cancellationToken);
+            SaveSession();
         }
         catch
         {
@@ -70,10 +69,53 @@ public sealed class WorkflowApprovalClient(HttpClient http)
         }
     }
 
+    public async Task<bool> RestoreAsync(CancellationToken cancellationToken)
+    {
+        if (IsSignedIn) return true;
+        if (sessionStore?.Read() is not { } refresh) return false;
+
+        try
+        {
+            var session = await SendAsync<Session>(HttpMethod.Post, "auth/refresh",
+                new { refreshToken = ValidateToken(refresh) }, null, cancellationToken);
+            SetSession(session);
+            await VerifyReviewScopeAsync(cancellationToken);
+            SaveSession();
+            return true;
+        }
+        catch (WorkflowApprovalException error) when (error.Status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            ClearSession();
+            sessionStore.Clear();
+            return false;
+        }
+        catch
+        {
+            ClearSession();
+            throw;
+        }
+    }
+
+    private async Task VerifyReviewScopeAsync(CancellationToken cancellationToken)
+    {
+        var scope = await GetAsync<Scope>("bootstrap", cancellationToken);
+        if (scope.ActiveCompany?.Id != ReviewCompany && scope.Companies?.Any(company => company.Id == ReviewCompany) == true)
+        {
+            var selected = await SendAsync<Session>(HttpMethod.Post, "session/company",
+                new { companyId = ReviewCompany }, _accessToken, cancellationToken);
+            _accessToken = ValidateToken(selected.AccessToken);
+            if (selected.RefreshToken is { } refresh) _refreshToken = ValidateToken(refresh);
+            scope = await GetAsync<Scope>("bootstrap", cancellationToken);
+        }
+        if (scope.ActiveCompany?.Id != ReviewCompany || scope.Capabilities?.Contains("workflow.review") != true)
+            throw new WorkflowApprovalException("Esta sesión no tiene acceso al Área CTO de XSoft.", HttpStatusCode.Forbidden);
+    }
+
     public async Task SignOutAsync(CancellationToken cancellationToken)
     {
         var token = _accessToken;
         ClearSession();
+        sessionStore?.Clear();
         if (token is not null)
             await SendAsync<JsonElement>(HttpMethod.Post, "auth/logout", new { }, token, cancellationToken);
     }
@@ -166,12 +208,18 @@ public sealed class WorkflowApprovalClient(HttpClient http)
             var refresh = _refreshToken;
             ClearSession();
             if (refresh is null) throw SignInRequired();
-            var session = await SendAsync<Session>(HttpMethod.Post, "auth/refresh", new { refreshToken = refresh }, null, cancellationToken);
-            SetSession(session);
-            try { return await SendAsync<T>(HttpMethod.Get, path, null, _accessToken, cancellationToken); }
+            try
+            {
+                var session = await SendAsync<Session>(HttpMethod.Post, "auth/refresh", new { refreshToken = refresh }, null, cancellationToken);
+                SetSession(session);
+                var result = await SendAsync<T>(HttpMethod.Get, path, null, _accessToken, cancellationToken);
+                SaveSession();
+                return result;
+            }
             catch (WorkflowApprovalException failure) when (failure.Status == HttpStatusCode.Unauthorized)
             {
                 ClearSession();
+                sessionStore?.Clear();
                 throw SignInRequired();
             }
         }
@@ -233,6 +281,12 @@ public sealed class WorkflowApprovalClient(HttpClient http)
             ? token : throw new WorkflowApprovalException(InvalidResponse);
 
     private void ClearSession() => (_accessToken, _refreshToken) = (null, null);
+
+    private void SaveSession()
+    {
+        if (_refreshToken is { } refresh) sessionStore?.Save(refresh);
+        else sessionStore?.Clear();
+    }
 
     private static bool IsRemoteFailure(Exception error) =>
         error is WorkflowApprovalException or HttpRequestException or OperationCanceledException;

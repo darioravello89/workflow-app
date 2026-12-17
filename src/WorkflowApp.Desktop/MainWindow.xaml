@@ -24,22 +24,77 @@
         <Style x:Key="PhaseBadge" TargetType="Border" BasedOn="{StaticResource Badge}">
             <Setter Property="HorizontalAlignment" Value="Left"/>
             <Style.Triggers>
-                <Trigger Property="Tag" Value="Active">
+                <Trigger Property="Tag" Value="Development">
                     <Setter Property="Background" Value="{StaticResource BlueSelection}"/>
                     <Setter Property="TextElement.Foreground" Value="{StaticResource Navy}"/>
                 </Trigger>
-                <Trigger Property="Tag" Value="Waiting">
+                <Trigger Property="Tag" Value="TestPreparation">
+                    <Setter Property="Background" Value="#F2E9FC"/>
+                    <Setter Property="TextElement.Foreground" Value="#633682"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Testing">
+                    <Setter Property="Background" Value="#F8E9F3"/>
+                    <Setter Property="TextElement.Foreground" Value="#812C63"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Building">
+                    <Setter Property="Background" Value="#EBF0D8"/>
+                    <Setter Property="TextElement.Foreground" Value="#45551C"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Publishing">
+                    <Setter Property="Background" Value="#DDF4F6"/>
+                    <Setter Property="TextElement.Foreground" Value="#0D5364"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Qa">
+                    <Setter Property="Background" Value="#DCF1E5"/>
+                    <Setter Property="TextElement.Foreground" Value="#216149"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Approval">
+                    <Setter Property="Background" Value="#FCE5D9"/>
+                    <Setter Property="TextElement.Foreground" Value="#8B3A16"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Queued">
                     <Setter Property="Background" Value="#FFF2D9"/>
                     <Setter Property="TextElement.Foreground" Value="{StaticResource Warning}"/>
+                </Trigger>
+                <Trigger Property="Tag" Value="Waiting">
+                    <Setter Property="Background" Value="#F1ECDF"/>
+                    <Setter Property="TextElement.Foreground" Value="#68491A"/>
                 </Trigger>
                 <Trigger Property="Tag" Value="Blocked">
                     <Setter Property="Background" Value="#FBE8ED"/>
                     <Setter Property="TextElement.Foreground" Value="#81233A"/>
                 </Trigger>
-                <Trigger Property="Tag" Value="Finished">
-                    <Setter Property="Background" Value="#E1F4ED"/>
-                    <Setter Property="TextElement.Foreground" Value="#0B5748"/>
+                <Trigger Property="Tag" Value="Paused">
+                    <Setter Property="Background" Value="#EDEAF2"/>
+                    <Setter Property="TextElement.Foreground" Value="#574666"/>
                 </Trigger>
+                <Trigger Property="Tag" Value="Finished">
+                    <Setter Property="Background" Value="#C3E2DA"/>
+                    <Setter Property="TextElement.Foreground" Value="#103E35"/>
+                </Trigger>
+                <DataTrigger Binding="{Binding Path=(SystemParameters.HighContrast)}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource {x:Static SystemColors.WindowBrushKey}}"/>
+                    <Setter Property="TextElement.Foreground" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"/>
+                    <Setter Property="BorderBrush" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"/>
+                    <Setter Property="BorderThickness" Value="1"/>
+                    <Setter Property="Padding" Value="7,2"/>
+                </DataTrigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="WorkflowProgressBar" TargetType="ProgressBar">
+            <Setter Property="Height" Value="7"/>
+            <Setter Property="Background" Value="{StaticResource BlueSelection}"/>
+            <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource ControlLine}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Focusable" Value="False"/>
+            <Setter Property="AutomationProperties.Name" Value="Avance del flujo"/>
+            <Style.Triggers>
+                <DataTrigger Binding="{Binding Path=(SystemParameters.HighContrast)}" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource {x:Static SystemColors.WindowBrushKey}}"/>
+                    <Setter Property="Foreground" Value="{DynamicResource {x:Static SystemColors.HighlightBrushKey}}"/>
+                    <Setter Property="BorderBrush" Value="{DynamicResource {x:Static SystemColors.WindowTextBrushKey}}"/>
+                </DataTrigger>
             </Style.Triggers>
         </Style>
         <Style x:Key="ApprovalCountBadge" TargetType="Border" BasedOn="{StaticResource Badge}">
@@ -47,8 +102,12 @@
             <Setter Property="TextElement.Foreground" Value="{StaticResource Navy}"/>
             <Style.Triggers>
                 <Trigger Property="Tag" Value="Pending">
-                    <Setter Property="Background" Value="{StaticResource Accent}"/>
+                    <Setter Property="Background" Value="#C5223C"/>
                     <Setter Property="TextElement.Foreground" Value="{StaticResource Surface}"/>
+                    <Setter Property="CornerRadius" Value="11"/>
+                    <Setter Property="MinWidth" Value="22"/>
+                    <Setter Property="MinHeight" Value="22"/>
+                    <Setter Property="Padding" Value="6,2"/>
                 </Trigger>
                 <Trigger Property="Tag" Value="Unavailable">
                     <Setter Property="Background" Value="#FFF2D9"/>
@@ -87,6 +146,19 @@
             <Setter Property="Padding" Value="12,10"/>
             <Setter Property="Margin" Value="0,0,0,4"/>
             <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}"/>
+            <Setter Property="AutomationProperties.HelpText" Value="{Binding StatusDetail, TargetNullValue=''}"/>
+            <Setter Property="ToolTipService.IsEnabled" Value="{Binding HasStatusDetail}"/>
+            <Setter Property="ToolTipService.ShowsToolTipOnKeyboardFocus" Value="True"/>
+            <Setter Property="ToolTipService.ShowDuration" Value="30000"/>
+            <Setter Property="ToolTip">
+                <Setter.Value>
+                    <ToolTip MaxWidth="400" Padding="10,8">
+                        <TextBlock TextWrapping="Wrap"
+                                   Text="{Binding PlacementTarget.DataContext.StatusDetail, RelativeSource={RelativeSource AncestorType=ToolTip}}"/>
+                    </ToolTip>
+                </Setter.Value>
+            </Setter>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
@@ -160,7 +232,8 @@
                         <StackPanel Orientation="Horizontal">
                             <AccessText Text="A_probaciones" VerticalAlignment="Center"/>
                             <Border x:Name="ApprovalsBadge" Style="{StaticResource ApprovalCountBadge}" Margin="8,0,0,0">
-                                <TextBlock x:Name="ApprovalsBadgeText" Text="Ingresá" FontSize="12" AutomationProperties.LiveSetting="Polite"/>
+                                <TextBlock x:Name="ApprovalsBadgeText" Text="Ingresá" FontSize="12"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
                             </Border>
                         </StackPanel>
                     </Button>
@@ -210,22 +283,26 @@
                                                    Margin="0,0,0,3"/>
                                         <TextBlock Text="{Binding Observation.Name}" FontWeight="SemiBold"
                                                    TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="44"/>
-                                        <Border Style="{StaticResource PhaseBadge}" Tag="{Binding PhaseTone}" Margin="0,6,0,0">
-                                            <TextBlock Text="{Binding PhaseBadge}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap"/>
-                                        </Border>
-                                        <TextBlock Text="{Binding Subtitle}" FontSize="12" Foreground="{StaticResource Muted}"
-                                                   TextWrapping="Wrap">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="Margin" Value="0,4,0,0"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding Subtitle}" Value="">
-                                                            <Setter Property="Visibility" Value="Collapsed"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
+                                        <Grid Margin="0,6,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                            </Grid.ColumnDefinitions>
+                                            <Border Style="{StaticResource PhaseBadge}" Tag="{Binding PhaseTone}" VerticalAlignment="Center">
+                                                <TextBlock Text="{Binding PhaseBadge}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                            </Border>
+                                            <Grid Grid.Column="1" Width="84" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                  Visibility="{Binding ProgressVisibility}">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <ProgressBar Style="{StaticResource WorkflowProgressBar}" Value="{Binding ProgressValue, Mode=OneWay}"
+                                                             Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                                <TextBlock Grid.Column="1" Text="{Binding ProgressText}" Style="{StaticResource SmallLabel}"
+                                                           MinWidth="33" TextAlignment="Right"/>
+                                            </Grid>
+                                        </Grid>
                                     </StackPanel>
                                 </DataTemplate>
                             </ListBox.ItemTemplate>
@@ -308,7 +385,10 @@
                                             <TextBlock Grid.Column="1" x:Name="DetailDuration" Style="{StaticResource SmallLabel}"
                                                        TextWrapping="Wrap" Margin="10,0,0,0" VerticalAlignment="Center"/>
                                         </Grid>
-                                        <Grid>
+                                        <TextBlock x:Name="DetailProgressText" Style="{StaticResource SmallLabel}"
+                                                   TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                                        <ProgressBar x:Name="DetailProgressBar" Style="{StaticResource WorkflowProgressBar}" Margin="0,5,0,0"/>
+                                        <Grid Margin="0,12,0,0">
                                             <Grid.ColumnDefinitions>
                                                 <ColumnDefinition Width="105"/>
                                                 <ColumnDefinition Width="*"/>
@@ -317,20 +397,16 @@
                                                 <RowDefinition Height="Auto"/>
                                                 <RowDefinition Height="Auto"/>
                                                 <RowDefinition Height="Auto"/>
-                                                <RowDefinition Height="Auto"/>
                                             </Grid.RowDefinitions>
-                                            <TextBlock Text="Etapa" Style="{StaticResource SmallLabel}" Margin="0,2,8,6"/>
-                                            <TextBlock Grid.Column="1" x:Name="DetailPhase" Style="{StaticResource Value}"
-                                                       FontWeight="SemiBold" Margin="0,0,0,6"/>
-                                            <TextBlock Grid.Row="1" Text="Quién debe actuar" Style="{StaticResource SmallLabel}"
+                                            <TextBlock Text="Quién debe actuar" Style="{StaticResource SmallLabel}"
                                                        TextWrapping="Wrap" Margin="0,2,8,6"/>
-                                            <TextBlock Grid.Row="1" Grid.Column="1" x:Name="DetailOwner" Style="{StaticResource Value}"
+                                            <TextBlock Grid.Column="1" x:Name="DetailOwner" Style="{StaticResource Value}"
                                                        FontWeight="SemiBold" Margin="0,0,0,6"/>
-                                            <TextBlock Grid.Row="2" Text="Qué falta" Style="{StaticResource SmallLabel}" Margin="0,2,8,6"/>
-                                            <TextBlock Grid.Row="2" Grid.Column="1" x:Name="DetailPending" Style="{StaticResource Value}"
+                                            <TextBlock Grid.Row="1" Text="Qué falta" Style="{StaticResource SmallLabel}" Margin="0,2,8,6"/>
+                                            <TextBlock Grid.Row="1" Grid.Column="1" x:Name="DetailPending" Style="{StaticResource Value}"
                                                        Margin="0,0,0,6"/>
-                                            <TextBlock Grid.Row="3" Text="Bloqueo o espera" Style="{StaticResource SmallLabel}" TextWrapping="Wrap" Margin="0,2,8,0"/>
-                                            <TextBlock Grid.Row="3" Grid.Column="1" x:Name="DetailBlocker" Style="{StaticResource Value}"/>
+                                            <TextBlock Grid.Row="2" Text="Bloqueo o espera" Style="{StaticResource SmallLabel}" TextWrapping="Wrap" Margin="0,2,8,0"/>
+                                            <TextBlock Grid.Row="2" Grid.Column="1" x:Name="DetailBlocker" Style="{StaticResource Value}"/>
                                         </Grid>
                                     </StackPanel>
                                 </Border>

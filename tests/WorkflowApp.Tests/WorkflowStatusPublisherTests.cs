@@ -51,6 +51,100 @@ public sealed class WorkflowStatusPublisherTests
     }
 
     [Fact]
+    public async Task PostsTheSpecificDriveBlockerWithoutLocalPaths()
+    {
+        using var handler = new CaptureHandler();
+        using var client = new HttpClient(handler);
+        await using var publisher = new WorkflowStatusPublisher(client, "fixture-token");
+        var now = DateTimeOffset.UtcNow;
+        var card = Card("680000000000000000000001", now) with
+        {
+            Phase = "Correctivo local preparado",
+            Blocker = "Falta la revisión de Drive en Chrome Dario.",
+            Pending = @"C:\private\artifact.jar"
+        };
+        Assert.True(publisher.Submit(new(now, null, [card], BaselineRead: true)));
+
+        var captured = await handler.Captured.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain("private", captured.Body);
+        using var json = JsonDocument.Parse(captured.Body);
+        var item = Assert.Single(json.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal("Bloqueada · Drive", item.GetProperty("phase").GetString());
+        Assert.Equal(card.Blocker, item.GetProperty("blocker").GetString());
+    }
+
+    [Theory]
+    [InlineData("El checkout de esta rama está reservado por la tarjeta #25849.", true)]
+    [InlineData(@"El checkout de esta rama está reservado por C:\private\repo.", false)]
+    public async Task PostsTheReservationOwnerOnlyForTheKnownFormat(string blocker, bool knownReservation)
+    {
+        using var handler = new CaptureHandler();
+        using var client = new HttpClient(handler);
+        await using var publisher = new WorkflowStatusPublisher(client, "fixture-token");
+        var now = DateTimeOffset.UtcNow;
+        var card = Card("680000000000000000000001", now) with
+        {
+            Phase = "Ingreso bloqueado",
+            Blocker = blocker,
+            Pending = @"C:\private\repo"
+        };
+        Assert.True(publisher.Submit(new(now, null, [card], BaselineRead: true)));
+
+        var captured = await handler.Captured.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain("private", captured.Body);
+        using var json = JsonDocument.Parse(captured.Body);
+        var item = Assert.Single(json.RootElement.GetProperty("items").EnumerateArray());
+        if (knownReservation)
+        {
+            Assert.Equal("Bloqueada · Reserva de rama", item.GetProperty("phase").GetString());
+            Assert.Equal(blocker, item.GetProperty("blocker").GetString());
+        }
+        else
+        {
+            Assert.Equal(JsonValueKind.Null, item.GetProperty("blocker").ValueKind);
+        }
+    }
+
+    [Fact]
+    public async Task PostsWaitingForAnOperatorWithoutReportingATechnicalBlock()
+    {
+        using var handler = new CaptureHandler();
+        using var client = new HttpClient(handler);
+        await using var publisher = new WorkflowStatusPublisher(client, "fixture-token");
+        var now = DateTimeOffset.UtcNow;
+        var pending = Card("680000000000000000000001", now) with { Phase = "Respuesta móvil pendiente" };
+        Assert.True(publisher.Submit(new(now, null, [pending], BaselineRead: true)));
+
+        using var json = JsonDocument.Parse((await handler.Captured.Task.WaitAsync(TimeSpan.FromSeconds(3))).Body);
+        var item = Assert.Single(json.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal("Respuesta móvil pendiente", item.GetProperty("phase").GetString());
+        Assert.Equal("Operador", item.GetProperty("owner").GetString());
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("blocker").ValueKind);
+    }
+
+    [Theory]
+    [InlineData("Enviando propuesta")]
+    [InlineData("Propuesta aprobada")]
+    [InlineData("Cambios solicitados")]
+    public async Task PostsApprovalLifecyclePhaseWithoutForwardingPrivateText(string phase)
+    {
+        using var handler = new CaptureHandler();
+        using var client = new HttpClient(handler);
+        await using var publisher = new WorkflowStatusPublisher(client, "fixture-token");
+        var now = DateTimeOffset.UtcNow;
+        var card = Card("680000000000000000000001", now) with { Phase = phase, Pending = @"C:\private\repo" };
+        Assert.True(publisher.Submit(new(now, null, [card], BaselineRead: true)));
+
+        var captured = await handler.Captured.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain("private", captured.Body);
+        using var json = JsonDocument.Parse(captured.Body);
+        var item = Assert.Single(json.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal(phase, item.GetProperty("phase").GetString());
+        Assert.Equal("Workflow App", item.GetProperty("owner").GetString());
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("blocker").ValueKind);
+    }
+
+    [Fact]
     public async Task SkipsStalePartialAndOversizeSnapshots()
     {
         using var handler = new CaptureHandler();

@@ -26,6 +26,37 @@ public sealed class WorkflowApprovalClientTests
     }
 
     [Fact]
+    public async Task RestoresTheReviewerSessionFromAStoredRefreshTokenAndCountsWithoutLoggingInAgain()
+    {
+        using var handler = new Backend(HttpStatusCode.OK, Detail("pending")) { PendingCount = 2, RememberSession = true };
+        using var http = new HttpClient(handler);
+        var store = new MemorySession();
+        await new WorkflowApprovalClient(http, store).SignInAsync("reviewer", "fixture-password", default);
+        Assert.Equal("refresh-one", store.Read());
+
+        var reopened = new WorkflowApprovalClient(http, store);
+        Assert.True(await reopened.RestoreAsync(default));
+        Assert.Equal(2, await reopened.PendingCountAsync(default));
+        Assert.Equal("refresh-two", store.Read());
+        Assert.Equal(1, handler.Logins);
+        await reopened.SignOutAsync(default);
+        Assert.Null(store.Read());
+    }
+
+    [Fact]
+    public async Task RevokedRefreshRequiresAuthenticationAndDoesNotImplyAnEmptyInbox()
+    {
+        using var handler = new Backend(HttpStatusCode.OK, Detail("pending")) { RejectRefresh = true };
+        using var http = new HttpClient(handler);
+        var store = new MemorySession();
+        store.Save("refresh-one");
+        var client = new WorkflowApprovalClient(http, store);
+        Assert.False(await client.RestoreAsync(default));
+        Assert.Null(store.Read());
+        Assert.False(client.IsSignedIn);
+    }
+
+    [Fact]
     public async Task SavesOnlyTheDisplayedRevisionWithTheReviewerSession()
     {
         using var handler = new Backend(HttpStatusCode.OK, Detail("answered", "approve", "Va bien"));
@@ -128,9 +159,20 @@ public sealed class WorkflowApprovalClientTests
         answeredAt = decision is null ? null : "2026-12-09T10:00:00.000Z",
     };
 
+    private sealed class MemorySession : IWorkflowApprovalSessionStore
+    {
+        private string? _refreshToken;
+        public string? Read() => _refreshToken;
+        public void Save(string refreshToken) => _refreshToken = refreshToken;
+        public void Clear() => _refreshToken = null;
+    }
+
     private sealed class Backend(HttpStatusCode? answerStatus, object current) : HttpMessageHandler
     {
         public int PendingCount { get; set; }
+        public bool RememberSession { get; init; }
+        public bool RejectRefresh { get; init; }
+        public int Logins { get; private set; }
         public int AnswerPosts { get; private set; }
         public int DetailGets { get; private set; }
         public string? AnswerAuthorization { get; private set; }
@@ -144,9 +186,18 @@ public sealed class WorkflowApprovalClientTests
             {
                 using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
                 Assert.Equal("reviewer", body.RootElement.GetProperty("username").GetString());
-                Assert.False(body.RootElement.GetProperty("remember").GetBoolean());
-                return Ok(new { accessToken = "login-access-token" });
+                Assert.Equal(RememberSession, body.RootElement.GetProperty("remember").GetBoolean());
+                Logins++;
+                return Ok(new { accessToken = "login-access-token", refreshToken = RememberSession ? "refresh-one" : null });
             }
+            if (path.EndsWith("/auth/refresh"))
+            {
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                Assert.Equal("refresh-one", body.RootElement.GetProperty("refreshToken").GetString());
+                return RejectRefresh ? new HttpResponseMessage(HttpStatusCode.Unauthorized) :
+                    Ok(new { accessToken = "scoped-access-token", refreshToken = "refresh-two" });
+            }
+            if (path.EndsWith("/auth/logout")) return Ok(new { });
             if (path.EndsWith("/bootstrap"))
             {
                 return request.Headers.Authorization?.Parameter == "scoped-access-token"

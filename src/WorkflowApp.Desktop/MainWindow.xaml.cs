@@ -37,6 +37,8 @@ public partial class MainWindow : Window
     private CardObservation? _replayedCard;
     private Uri? _detailsLink;
 
+    internal event Action<int?, string>? ApprovalBadgeChanged;
+
     public MainWindow(ObservationService observer, PilotOptions options, WorkflowApprovalClient approvals,
         WorkflowStatusPublisher? statusPublisher = null, string? publisherSetupWarning = null)
     {
@@ -110,15 +112,15 @@ public partial class MainWindow : Window
 
     private async Task ReadApprovalBadgeAsync()
     {
-        if (!_approvals.IsSignedIn)
-        {
-            RenderApprovalBadge("Ingresá", null, "Iniciá sesión para ver las aprobaciones pendientes.");
-            return;
-        }
-
         _readingApprovalBadge = true;
         try
         {
+            if (!await _approvals.RestoreAsync(_lifetime.Token))
+            {
+                if (!_closed) RenderApprovalBadge("Por verificar", "Unavailable",
+                    "Entrá a Aprobaciones para vincular tu sesión de XPortal a esta PC.");
+                return;
+            }
             var pending = await _approvals.PendingCountAsync(_lifetime.Token);
             if (_closed) return;
             var label = pending switch
@@ -128,15 +130,12 @@ public partial class MainWindow : Window
                 >= 100 => "100+ pendientes",
                 _ => $"{pending} pendientes",
             };
-            RenderApprovalBadge(label, pending > 0 ? "Pending" : null, "Aprobaciones pendientes verificadas en la bandeja de XPortal.");
+            RenderApprovalBadge(label, pending > 0 ? "Pending" : null, "Aprobaciones pendientes verificadas en la bandeja de XPortal.", pending);
         }
         catch (Exception error) when (error is WorkflowApprovalException or HttpRequestException or OperationCanceledException)
         {
             if (_closed) return;
-            if (_approvals.IsSignedIn)
-                RenderApprovalBadge("Por verificar", "Unavailable", "No se pudo actualizar el estado de la bandeja de XPortal.");
-            else
-                RenderApprovalBadge("Ingresá", null, "Volvé a iniciar sesión para ver las aprobaciones pendientes.");
+            RenderApprovalBadge("Por verificar", "Unavailable", "No se pudo actualizar el estado de la bandeja de XPortal.");
         }
         finally
         {
@@ -145,12 +144,19 @@ public partial class MainWindow : Window
         }
     }
 
-    private void RenderApprovalBadge(string label, string? tone, string help)
+    private void RenderApprovalBadge(string label, string? tone, string help, int? pending = null)
     {
-        ApprovalsBadgeText.Text = label;
+        ApprovalsBadgeText.Text = pending switch
+        {
+            >= 100 => "100+",
+            > 0 => pending.Value.ToString(DisplayCulture),
+            _ => label,
+        };
         ApprovalsBadge.Tag = tone;
-        ApprovalsButton.ToolTip = help;
-        AutomationProperties.SetHelpText(ApprovalsButton, $"{label}. {help}");
+        var description = $"{label}. {help}";
+        ApprovalsButton.ToolTip = description;
+        AutomationProperties.SetHelpText(ApprovalsButton, description);
+        ApprovalBadgeChanged?.Invoke(pending, label);
     }
 
     private async Task RefreshCardsAsync()
@@ -291,24 +297,26 @@ public partial class MainWindow : Window
             ? new Uri($"https://trello.com/c/{shortLink}", UriKind.Absolute)
             : null;
         OpenCard.Visibility = _detailsLink is null ? Visibility.Collapsed : Visibility.Visible;
-        var badge = StatusBadge(card, _refreshFailed && !replay);
-        DetailStatus.Text = badge.Label;
-        DetailPhaseBadge.Tag = badge.Tone;
-        DetailDuration.Text = FormatElapsedTime(card, _refreshFailed && !replay);
-        DetailPhase.Text = card.CoordinatorUncertain ? $"{card.Phase} · Por confirmar" : card.Phase;
+        var refreshFailed = _refreshFailed && !replay;
+        var progress = WorkflowProgress.Describe(card, refreshFailed);
+        DetailStatus.Text = progress.Label;
+        DetailPhaseBadge.Tag = progress.Tone;
+        DetailDuration.Text = FormatElapsedTime(card, refreshFailed);
+        DetailProgressText.Text = FormatProgress(progress);
+        DetailProgressBar.Value = progress.Percent ?? 0;
+        DetailProgressBar.Visibility = progress.Percent.HasValue ? Visibility.Visible : Visibility.Collapsed;
         DetailPending.Text = card.Pending;
         DetailBlocker.Text = string.IsNullOrWhiteSpace(card.Blocker) ? "Sin bloqueo identificado" : card.Blocker;
         DetailOwner.Text = card.Owner switch
         {
             "Operador" => "Vos",
-            "Coordinador actual" when badge.Tone is "Active" or "Waiting" => "Coordinador actual · Podés esperar",
             { Length: > 0 } owner => owner,
             _ => "Responsable por confirmar",
         };
         var readAt = card.VerifiedAt is { } verified
             ? $"Observación verificada el {FormatTime(verified)}"
             : "Observación sin fecha de verificación";
-        DetailVerified.Text = card.IsStale || (_refreshFailed && !replay) ? $"{readAt} · Puede estar desactualizada" : readAt;
+        DetailVerified.Text = card.IsStale || refreshFailed ? $"{readAt} · Puede estar desactualizada" : readAt;
 
         EvidenceList.ItemsSource = card.Evidence.Select(item => new EvidenceRow(item)).ToArray();
         EvidenceEmpty.Visibility = card.Evidence.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -483,27 +491,11 @@ public partial class MainWindow : Window
 
     private static string FormatTime(DateTimeOffset at) => at.ToLocalTime().ToString("dd/MM/yyyy HH:mm", DisplayCulture);
 
-    private static (string Label, string Tone) StatusBadge(CardObservation card, bool refreshFailed)
-    {
-        if (card.IsStale || refreshFailed || card.CoordinatorUncertain)
-            return ("Por confirmar", "Unknown");
+    private static string FormatPercent(int percent) => $"{percent.ToString(DisplayCulture)} %";
 
-        return card.Phase switch
-        {
-            "Desarrollo en tanda" or "Validación de la tanda" or "Publicación de la tanda" => ("En proceso", "Active"),
-            "Pase a QA registrado · instalador posterior" => ("En QA · Instalador pendiente", "Waiting"),
-            "Pase a QA registrado" or "Pase a QA verificado" => ("Entregada a QA", "Finished"),
-            "Respuesta móvil pendiente" => ("Espera tu aprobación", "Waiting"),
-            "Respuesta móvil registrada" => ("Respuesta registrada", "Waiting"),
-            "Pausa registrada" => ("Pausada", "Blocked"),
-            "En cola" => ("En cola", "Waiting"),
-            "Código publicado · artefacto pendiente" => ("Pendiente de entrega", "Waiting"),
-            "Fuera de Desarrollo" => ("Fuera de Desarrollo", "Unknown"),
-            "Desarrollo · avance por confirmar" => ("Por confirmar", "Unknown"),
-            _ when !string.IsNullOrWhiteSpace(card.Blocker) => ("Bloqueada", "Blocked"),
-            _ => ("Por confirmar", "Unknown"),
-        };
-    }
+    private static string FormatProgress(WorkflowCardProgress progress) => progress.Percent is { } percent
+        ? $"{FormatPercent(percent)} · {progress.CompletedSteps} de {progress.TotalSteps} pasos verificados"
+        : "Avance por verificar";
 
     private static string FormatElapsedTime(CardObservation card, bool refreshFailed)
     {
@@ -538,11 +530,20 @@ public partial class MainWindow : Window
 
     private sealed class CardRow(CardObservation observation, bool refreshFailed)
     {
+        private readonly WorkflowCardProgress _progress = WorkflowProgress.Describe(observation, refreshFailed);
+
         public CardObservation Observation { get; } = observation;
         public string KindLabel => MainWindow.KindLabel(Observation.Kind);
-        public string PhaseBadge => StatusBadge(Observation, refreshFailed).Label;
-        public string PhaseTone => StatusBadge(Observation, refreshFailed).Tone;
-        public string Subtitle => Observation.IsStale || refreshFailed ? "Último estado conocido · puede estar desactualizado" : Observation.Phase;
+        public string PhaseBadge => _progress.Label;
+        public string PhaseTone => _progress.Tone;
+        public int ProgressValue => _progress.Percent ?? 0;
+        public Visibility ProgressVisibility => _progress.Percent.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        public string ProgressText => _progress.Percent is { } percent ? FormatPercent(percent) : "";
+        public string AccessibleName => $"{Observation.Name}. {PhaseBadge}. {FormatProgress(_progress)}";
+        public string? StatusDetail => Observation.IsStale || refreshFailed
+            ? "Último estado conocido · puede estar desactualizado"
+            : _progress.Tone is "Blocked" or "Paused" or "Waiting" ? Observation.Blocker : null;
+        public bool HasStatusDetail => !string.IsNullOrWhiteSpace(StatusDetail);
     }
 
     private sealed class EvidenceRow(ObservationEvidence evidence)
