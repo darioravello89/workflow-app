@@ -102,6 +102,38 @@ function stableReceipt(step, receipt) {
   return { ...fields, ...(step === 'qa-move' ? { position: receipt.position } : {}) };
 }
 
+export function readClosedXGestionDelivery(stateDir, card) {
+  if (card.source !== 'xgestion' || !id.test(card.cardId ?? '') || !id.test(card.entryActionId ?? '')) return null;
+  let db;
+  try {
+    db = new DatabaseSync(join(stateDir, 'deliveries.sqlite'), { readOnly: true, timeout: 1000 });
+    if (db.prepare('PRAGMA application_id').get().application_id !== DB_APPLICATION) return null;
+    const key = hash([card.cardId, card.entryActionId]);
+    const plan = db.prepare('SELECT scope, closed FROM plans WHERE key=?').get(key);
+    if (plan?.closed !== 1) return null;
+    const scope = normalize(JSON.parse(plan.scope));
+    if (scope.cardId !== card.cardId || scope.entryActionId !== card.entryActionId ||
+        scope.branch !== card.branch || scope.qaCommentId !== (card.pendingQaCommentId ?? null)) return null;
+    const steps = [...dependencies.keys()].filter(step => scope.branch.endsWith('-lts') || !step.startsWith('installer-'));
+    const evidence = new Map();
+    const operation = db.prepare('SELECT state, receipt FROM effects WHERE plan=? AND step=?');
+    for (const step of steps) {
+      const row = operation.get(key, step);
+      if (row?.state !== 'verified') return null;
+      const receipt = JSON.parse(row.receipt);
+      if (!verified(step, receipt, scope, evidence)) return null;
+      evidence.set(step, receipt);
+    }
+    const { sha256, snapshot, buildRoot } = evidence.get('jar-seal');
+    return { commit: scope.commit, branch: scope.branch, owner: scope.owner, sha256, snapshot, buildRoot,
+      commentId: evidence.get('qa-comment').commentId, listId: scope.qaListId };
+  } catch {
+    return null;
+  } finally {
+    db?.close();
+  }
+}
+
 // A retest of the published bytes needs neither a development checkout nor a new build.
 // Hold the publication lease through the QA handoff so another release cannot replace the JAR.
 export async function withPublishedJar({ stateDir, source }, action) {

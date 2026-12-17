@@ -40,10 +40,10 @@ function allowedEnvironment() {
   return Object.fromEntries(Object.entries(process.env).filter(([name]) => allowed.has(name.toLowerCase())));
 }
 
-async function localGit(cwd, args) {
+async function localGit(cwd, args, encoding = 'utf8') {
   const { stdout } = await command('git', ['-c', 'core.fsmonitor=false', '-C', cwd, ...args], {
     env: { ...allowedEnvironment(), GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
-    timeout: 15_000, maxBuffer: maxJsonBytes, windowsHide: true,
+    encoding, timeout: 15_000, maxBuffer: encoding === 'buffer' ? 64 * 1024 * 1024 : maxJsonBytes, windowsHide: true,
   });
   return stdout;
 }
@@ -406,6 +406,57 @@ async function worktreeFiles(git, identity) {
     }
   }
   return files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+}
+
+export async function verifyCompletedCheckout({ job, delivery, git = localGit }) {
+  const { prepared, receipt, resource } = job;
+  if (!isAbsolute(resource ?? '') || !isAbsolute(delivery.snapshot ?? '') ||
+      !isAbsolute(delivery.buildRoot ?? '') || !isAbsolute(prepared?.gitCommonDir ?? '') ||
+      !/^[a-f0-9]{40}$/.test(prepared?.head ?? '') || !/^[a-f0-9]{40}$/.test(delivery.commit ?? '') ||
+      !Array.isArray(receipt?.files) || !receipt.files.length) return false;
+  const files = receipt.files;
+  if (files.some(({ path, change, sha256: hash }) => typeof path !== 'string' || !path ||
+      /[\u0000-\u001f\\]/u.test(path) || path.startsWith('/') ||
+      path.split('/').some(part => !part || ['.', '..', '.git'].includes(part.toLowerCase())) ||
+      !['??', ' M', ' T', ' D'].includes(change) ||
+      (change === ' D' ? hash !== null : !/^[a-f0-9]{64}$/.test(hash ?? '')))) return false;
+  const info = await lstat(delivery.snapshot);
+  if (!info.isFile() || info.size > 512 * 1024 || !equalPath(await realpath(delivery.snapshot), delivery.snapshot))
+    return false;
+  const built = JSON.parse(await readFile(delivery.snapshot, 'utf8'));
+  if (built.kind !== 'xsoft-build-worktree-v1' || built.repoId !== 'xgestion' ||
+      built.owner !== delivery.owner || built.commit !== delivery.commit || built.branch !== delivery.branch ||
+      !isAbsolute(built.developmentRoot ?? '') || !equalPath(built.developmentRoot, resource) ||
+      !isAbsolute(built.repoRoot ?? '') || !equalPath(built.repoRoot, delivery.buildRoot) ||
+      equalPath(resource, delivery.buildRoot)) return false;
+
+  const read = async (...args) => (await git(resource, args)).trim();
+  const [root, common, branch, status] = await Promise.all([
+    read('rev-parse', '--show-toplevel'), read('rev-parse', '--path-format=absolute', '--git-common-dir'),
+    read('branch', '--show-current'), read('status', '--porcelain=v1', '--untracked-files=all'),
+  ]);
+  if (!isAbsolute(root) || relative(root, resource) !== '' || !isAbsolute(common) ||
+      relative(common, prepared.gitCommonDir) !== '' || branch !== delivery.branch || status)
+    return false;
+  await read('merge-base', '--is-ancestor', delivery.commit, 'HEAD');
+  await read('merge-base', '--is-ancestor', prepared.head, delivery.commit);
+  const paths = files.map(file => ':(literal)' + file.path);
+  const history = await read('rev-list', '--ancestry-path', prepared.head + '..' + delivery.commit);
+  for (const commit of history.split(/\r?\n/).filter(Boolean)) {
+    const checkoutFiles = new Set((await git(resource, ['ls-tree', '-z', '-r', '--name-only', commit, '--', ...paths])).split('\0'));
+    let matches = true;
+    for (const file of files) {
+      if (file.change === ' D') matches = !checkoutFiles.has(file.path);
+      else if (!checkoutFiles.has(file.path)) matches = false;
+      else {
+        const contents = await git(resource, ['cat-file', '--filters', '--path=' + file.path, commit + ':' + file.path], 'buffer');
+        matches = sha256(contents) === file.sha256;
+      }
+      if (!matches) break;
+    }
+    if (matches) return !(await read('status', '--porcelain=v1', '--untracked-files=all'));
+  }
+  return false;
 }
 
 // Called under the executor's exclusive authority. A partial result keeps
@@ -1029,5 +1080,6 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
     return run({ card, jobId, prepared, continuation: { previous, files, response } });
   }
 
-  return { prepare, run, inspect, prepareBackendContinuation, runBackendContinuation };
+  return { prepare, run, inspect, prepareBackendContinuation, runBackendContinuation,
+    verifyCompletedDelivery: (job, delivery) => verifyCompletedCheckout({ job, delivery, git }) };
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -17,6 +17,46 @@ const card = { id: '1'.repeat(24), entryActionId: '2'.repeat(24), pendingQaComme
 const pdfCard = { ...card, qaPdfAttachmentId: '4'.repeat(24), qaEvidenceRequestId: '5'.repeat(24),
   requirement: 'Conciliar el importe de la factura adjunta.' };
 const sessionId = '21f0a815-1ed1-4e2f-914e-a76cc084a972';
+
+test('reconcilia los bytes del trabajador en un ancestro sin liberar un checkout sucio', async t => {
+  const directory = await realpath(await mkdtemp(join(tmpdir(), 'workflow-completed-checkout-')));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const checkout = join(directory, 'development'), buildRoot = join(directory, 'build');
+  await mkdir(checkout);
+  await mkdir(buildRoot);
+  const git = (...args) => execFileSync('git', ['-C', checkout, ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const current = () => git('rev-parse', 'HEAD').toString().trim();
+  const commit = async message => {
+    git('add', '--', 'fix.bin', 'novedades.json');
+    git('-c', 'user.name=QA', '-c', 'user.email=qa@example.invalid', 'commit', '--no-gpg-sign', '-m', message);
+    return current();
+  };
+  git('init', '-b', 'release/189');
+  await writeFile(join(checkout, 'fix.bin'), Buffer.from([0, 9, 255]));
+  await writeFile(join(checkout, 'novedades.json'), '[]\n');
+  const head = await commit('Base de la devolución');
+  await writeFile(join(checkout, 'fix.bin'), Buffer.from([0, 10, 254]));
+  await writeFile(join(checkout, 'novedades.json'), '["fix"]\n');
+  const correction = await commit('Correctivo del trabajador');
+  const files = ['fix.bin', 'novedades.json'].map(path => ({ path, change: ' M',
+    sha256: createHash('sha256').update(git('cat-file', '--filters', '--path=' + path, correction + ':' + path)).digest('hex') }));
+  await writeFile(join(checkout, 'novedades.json'), '["fix", "otra novedad publicada"]\n');
+  const released = await commit('Integración del catálogo antes del build');
+  const branch = 'release/189', owner = 'manual-qa';
+  const snapshot = join(directory, 'snapshot.json');
+  await writeFile(snapshot, JSON.stringify({ kind: 'xsoft-build-worktree-v1', repoId: 'xgestion',
+    owner, commit: released, branch, repoRoot: buildRoot, developmentRoot: checkout }));
+  const job = { resource: checkout, prepared: { head, gitCommonDir: join(checkout, '.git') }, receipt: { files } };
+  const delivery = { snapshot, buildRoot, branch, owner, commit: released };
+  assert.equal(await workers.verifyCompletedCheckout({ job, delivery }), true);
+  assert.equal(await workers.verifyCompletedCheckout({ job, delivery: { ...delivery, owner: 'otro-ingreso' } }), false);
+  const dirty = join(checkout, 'preservar.txt');
+  await writeFile(dirty, 'trabajo en curso');
+  assert.equal(await workers.verifyCompletedCheckout({ job, delivery }), false);
+  await unlink(dirty);
+  const modified = { ...job, receipt: { files: [{ ...files[0], sha256: '0'.repeat(64) }, files[1]] } };
+  assert.equal(await workers.verifyCompletedCheckout({ job: modified, delivery }), false);
+});
 
 async function fixture(t, behavior = 'success', { loadQaPdf, loadQaImage, loadGifFrames,
   repository = 'xsoft/xgestion2', outputNext = 'Verificar el resultado.', changedFile = 'fix.txt',

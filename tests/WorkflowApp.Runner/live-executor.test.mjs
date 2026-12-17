@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { withLiveExecutor } from '../../src/WorkflowApp.Runner/live-executor.mjs';
 import { openLiveJournal, workerId } from '../../src/WorkflowApp.Runner/live-journal.mjs';
 import { createReceiptProvider } from '../../src/WorkflowApp.Runner/live-release.mjs';
+import { advanceLiveDelivery } from '../../src/WorkflowApp.Runner/live-delivery.mjs';
 
 const card = (digit, branch = 'lts') => ({ cardId: digit.repeat(24), entryActionId: ('0' + digit).repeat(12),
   entryAt: '2026-12-11T12:00:00Z', kind: 'qa-correction', branch });
@@ -17,6 +18,83 @@ const jobKey = card => `${card.cardId}:${card.entryActionId}`;
 const criticalLabelId = 'a'.repeat(24);
 const pauseLabelId = 'b'.repeat(24);
 const pauseLabel = { id: pauseLabelId, name: 'Pausa Workflow' };
+
+test('una entrega cerrada por el operador libera la reserva histórica tras cotejar el checkout', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-completed-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const branch = 'release/189';
+  const qaCommentId = 'e'.repeat(24);
+  const owner = { ...card('1', branch), source: 'xgestion', pendingQaCommentId: qaCommentId, name: '25694 - Integridad' };
+  const next = { ...card('2', branch), source: 'xgestion' };
+  const checkout = join(stateDir, 'development');
+  const commit = 'a'.repeat(40);
+  const scope = { cardId: owner.cardId, entryActionId: owner.entryActionId, branch, commit, qaCommentId,
+    owner: 'manual-qa', qaListId: 'd'.repeat(24), targets: { 'jar-drive': 'drive', 'jar-ftps': 'ftps' } };
+  const published = { commit, sha256: 'a'.repeat(64), sizeBytes: 200, branch };
+  let qaVerified = false;
+  const provider = {
+    async observe(step) {
+      const checked = { ...published };
+      if (step.endsWith('-drive') || step.endsWith('-ftps')) {
+        checked.destination = scope.targets[step];
+        checked.readBackVerified = true;
+      }
+      if (step.startsWith('qa-')) {
+        if (!qaVerified) return { state: 'unknown' };
+        Object.assign(checked, { cardId: owner.cardId, entryActionId: owner.entryActionId,
+          commentId: qaCommentId, listId: scope.qaListId, position: 1 });
+      }
+      return { state: 'applied', receipt: checked };
+    },
+  };
+  const register = () => advanceLiveDelivery({ stateDir, scope, provider });
+  const journal = openLiveJournal(join(stateDir, 'jobs.sqlite'));
+  journal.observe(scan(owner));
+  const prepared = { cardId: owner.cardId, entryActionId: owner.entryActionId, pendingQaCommentId: qaCommentId,
+    branch, checkout, head: 'b'.repeat(40), pin: 'c'.repeat(64) };
+  journal.transitions(jobKey(owner), { phase: 'prepared', resource: checkout, prepared,
+    receipt: { pin: prepared.pin, files: [{ path: 'fix.java', change: ' M', sha256: 'd'.repeat(64) }] } }, owner.entryAt);
+  journal.close();
+
+  let canReconcile = false;
+  let checks = 0;
+  const launched = [];
+  await withLiveExecutor({
+    stateDir, routes: { [branch]: { checkout } }, trello: { scan: async () => scan(next) },
+    verifyAuthority: async () => true,
+    worker: {
+      async verifyCompletedDelivery(job, proof) {
+        assert.equal(job.id, jobKey(owner));
+        assert.equal(proof.commit, commit);
+        assert.equal(proof.commentId, qaCommentId);
+        checks++;
+        return canReconcile;
+      },
+      async prepare({ card: value }) { launched.push(value.cardId); return { checkout }; },
+      async run() { return result; },
+    },
+    async action({ tick, read }) {
+      await register();
+      await tick();
+      assert.equal(checks, 0);
+      assert.equal(read().find(job => job.id === jobKey(owner)).resource, checkout);
+      qaVerified = true;
+      assert.equal((await register()).complete, true);
+      await tick();
+      assert.equal(checks, 1);
+      assert.equal(read().find(job => job.id === jobKey(owner)).resource, checkout);
+      assert.deepEqual(launched, []);
+      canReconcile = true;
+      await tick();
+      await tick();
+      const prior = read().find(job => job.id === jobKey(owner));
+      assert.equal(prior.phase, 'delivered');
+      assert.equal(prior.resource, null);
+      assert.equal(prior.receipt.xgestionDelivery.commit, commit);
+      assert.deepEqual(launched, [next.cardId]);
+    },
+  });
+});
 
 for (const operation of ['preparación', 'conciliación']) {
   test(`un worktree avanza mientras otro demora su ${operation}`, async t => {

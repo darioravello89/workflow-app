@@ -3,6 +3,7 @@ import { mkdir, rename, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { openLiveJournal, workerId } from './live-journal.mjs';
 import { withRecoveryLease } from './recovery.mjs';
+import { readClosedXGestionDelivery } from './live-delivery.mjs';
 
 const waitFor = (phase, reason, next) => ({ phase, reason, next });
 const importing = 'adopting';
@@ -226,6 +227,29 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
       });
     }
 
+    function reconcileClosedDelivery(job) {
+      const { card, prepared, receipt, resource } = job;
+      if (job.inLane || job.phase !== 'prepared' || !worker.verifyCompletedDelivery ||
+          !prepared || !sameAdmission(prepared, card) || !/^[a-f0-9]{64}$/.test(prepared.pin ?? '') ||
+          prepared.pin !== receipt?.pin ||
+          !isAbsolute(resource ?? '') || !isAbsolute(prepared.checkout ?? '') ||
+          relative(resource, prepared.checkout) !== '') return false;
+      const delivery = readClosedXGestionDelivery(stateDir, card);
+      if (!delivery || (receipt.commit && receipt.commit !== delivery.commit)) return false;
+      begin(job, async () => {
+        let confirmed = false;
+        try { confirmed = await worker.verifyCompletedDelivery(job, delivery); } catch { return; }
+        if (!confirmed) return;
+        const current = journal.get(job.id);
+        if (!current || current.inLane || current.phase !== 'prepared' ||
+            current.resource !== resource || current.prepared?.pin !== prepared.pin) return;
+        const { commit, branch, sha256, commentId, listId } = delivery;
+        save(current, { ...waitFor('delivered', null, 'QA debe verificar la entrega.'),
+          resource: null, receipt: { ...current.receipt, xgestionDelivery: { commit, branch, sha256, commentId, listId } } });
+      });
+      return true;
+    }
+
     function followBackendEvidence(job, resume) {
       if (followingEvidence.has(job.id)) return;
       function report(state) {
@@ -327,6 +351,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
         }
         for (const job of journal.all()) {
           if (pending.has(job.id) || starting.has(job.id) || releasing.has(job.id)) continue;
+          if (freshScan && !authorityWarning && reconcileClosedDelivery(job)) continue;
           const localRepair = localRepairAdoptions.find(adoption => adoption.matches(job));
           if (localRepair) {
             if (freshScan && !authorityWarning && !paused(job)) {
