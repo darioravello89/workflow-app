@@ -4,7 +4,8 @@ import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import test from 'node:test';
-import { parkExitedQaGuide } from '../../src/WorkflowApp.Runner/live-exited-qa-guide.mjs';
+import * as qaGuides from '../../src/WorkflowApp.Runner/live-exited-qa-guide.mjs';
+const { parkExitedQaGuide } = qaGuides;
 
 test('el instalador del ejecutor incluye el módulo que archiva guías', async () => {
   const installer = await readFile(new URL('../../scripts/Install-WorkflowRunner.ps1', import.meta.url), 'utf8');
@@ -23,6 +24,7 @@ async function fixture(t, names = ['qa-25694-qa11.md']) {
   const prepared = { ...card, checkout, head: '4'.repeat(40), jobId: 'attempt', pin: '5'.repeat(64) };
   const files = await Promise.all(names.map(async name => {
     const path = 'docs/' + name;
+    if (name.startsWith('qa/')) await mkdir(join(checkout, 'docs', 'qa'), { recursive: true });
     await writeFile(join(checkout, path), name);
     return { path, change: '??', sha256: createHash('sha256').update(name).digest('hex') };
   }));
@@ -76,4 +78,18 @@ test('una recuperación interrumpida verifica las copias y conserva los archivos
   const proof = await parkExitedQaGuide({ ...input, inspect: () => assert.fail('intención verificada') });
   assert.equal(await present(files[1].path), false);
   assert.deepEqual(proof.files, files);
+});
+
+test('archiva la guía anidada de un retest bloqueado sin admitir archivos de código', async t => {
+  const { input, files, present } = await fixture(t, ['qa/25694-qa12-laboratorio.md']);
+  const job = { ...input.job, inLane: true, phase: 'blocked', receipt: { ...input.job.receipt, partial: true } };
+  const inspect = async () => ({ state: 'applied', result: { phase: 'blocked', receipt: job.receipt } });
+  assert.equal(typeof qaGuides.parkBlockedQaGuide, 'function');
+  assert.equal(await qaGuides.parkBlockedQaGuide({ ...input, job: { ...job,
+    receipt: { ...job.receipt, files: [...files, { ...files[0], path: 'src/Caja.java' }] } }, inspect }), null);
+  assert.equal(await qaGuides.parkBlockedQaGuide({ ...input, job }), null);
+  assert.equal(await present(files[0].path), true);
+  const proof = await qaGuides.parkBlockedQaGuide({ ...input, job, inspect });
+  assert.equal(await present(files[0].path), false);
+  assert.equal(await readFile(join(proof.archive, files[0].path), 'utf8'), 'qa/25694-qa12-laboratorio.md');
 });

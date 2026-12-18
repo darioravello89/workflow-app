@@ -141,6 +141,56 @@ test('archiva la guía de un retest ya fuera de Desarrollo y libera el checkout 
   });
 });
 
+test('un retest bloqueado sólo por evidencia conserva su motivo y libera el checkout si quedó una guía', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-blocked-guide-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const branch = 'release/189';
+  const previous = { ...card('1', branch), source: 'xgestion', pendingQaCommentId: 'e'.repeat(24), qaEvidence: 'original' };
+  const next = { ...card('2', branch), source: 'xgestion' };
+  const checkout = join(stateDir, 'development');
+  const prepared = { cardId: previous.cardId, entryActionId: previous.entryActionId,
+    pendingQaCommentId: previous.pendingQaCommentId, branch, checkout, pin: 'c'.repeat(64), head: 'b'.repeat(40),
+    evidenceSha256: createHash('sha256').update(JSON.stringify(previous.qaEvidence)).digest('hex') };
+  const receipt = { pin: prepared.pin, partial: true,
+    files: [{ path: 'docs/qa/25694-qa12-laboratorio.md', change: '??', sha256: 'd'.repeat(64) }] };
+  const reason = 'Falta repetir el caso en el ERP.';
+  const journal = openLiveJournal(join(stateDir, 'jobs.sqlite'));
+  journal.observe(scan(previous));
+  journal.transitions(jobKey(previous), { phase: 'blocked', reason, resource: checkout, prepared, receipt }, previous.entryAt);
+  journal.close();
+  const proof = { pin: prepared.pin, files: receipt.files, archive: join(stateDir, 'archived'),
+    cardId: previous.cardId, entryActionId: previous.entryActionId, qaReturnId: previous.pendingQaCommentId };
+  const launched = [];
+  let evidence = previous.qaEvidence;
+  await withLiveExecutor({
+    stateDir, routes: { [branch]: { checkout } }, trello: { scan: async () => scan({ ...previous, qaEvidence: evidence }, next) },
+    verifyAuthority: async () => true,
+    async archiveBlockedGuide({ job, authorize }) {
+      assert.equal(job.phase, 'blocked');
+      assert.equal(await authorize(), true);
+      return proof;
+    },
+    worker: { async prepare({ card }) { launched.push(card.cardId); return { checkout }; },
+      async run() { return result; } },
+    async action({ tick, read }) {
+      await tick();
+      await tick();
+      const old = read().find(job => job.id === jobKey(previous));
+      assert.equal(old.phase, 'blocked');
+      assert.equal(old.reason, reason);
+      assert.equal(old.resource, null);
+      assert.deepEqual(old.receipt.archivedPreparation, proof);
+      assert.deepEqual(launched, [next.cardId]);
+      evidence = 'repetición funcional adjunta';
+      await tick();
+      const reopened = read().find(job => job.id === jobKey(previous));
+      assert.ok(['queued', 'waiting'].includes(reopened.phase));
+      assert.equal(reopened.prepared, null);
+      assert.deepEqual(launched, [next.cardId]);
+    },
+  });
+});
+
 test('un ingreso con una entrega en curso conserva su avance mientras otro checkout despacha', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-existing-delivery-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));

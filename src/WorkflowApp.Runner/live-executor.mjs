@@ -4,7 +4,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { openLiveJournal, workerId } from './live-journal.mjs';
 import { withRecoveryLease } from './recovery.mjs';
 import { readXGestionDelivery } from './live-delivery.mjs';
-import { isExitedQaGuide, parkExitedQaGuide } from './live-exited-qa-guide.mjs';
+import { isBlockedQaGuide, isExitedQaGuide, parkBlockedQaGuide, parkExitedQaGuide } from './live-exited-qa-guide.mjs';
 
 const waitFor = (phase, reason, next) => ({ phase, reason, next });
 const importing = 'adopting';
@@ -59,6 +59,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
   preparationDeferrals = new Set(),
   queuePolicy = {},
   archiveExitedGuide = parkExitedQaGuide,
+  archiveBlockedGuide = parkBlockedQaGuide,
   clock = () => new Date().toISOString(), action }) {
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   return withRecoveryLease(join(stateDir, 'authority.sqlite'), async () => {
@@ -207,6 +208,17 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
 
     function reconcileFinishedDiagnosis(job) {
       const { resource, prepared, receipt } = job;
+      const archivedGuide = receipt?.archivedPreparation;
+      if (resource === null && receipt?.partial === true && archivedGuide && prepared?.pin === archivedGuide.pin &&
+          prepared.pendingQaCommentId === archivedGuide.qaReturnId &&
+          sameAdmission(archivedGuide, job.card) && hasFreshEvidence(job)) {
+        const current = admittedForDispatch(job.id);
+        if (current && hasFreshEvidence(current)) save(current, {
+          ...waitFor('queued', null, 'Retomar el trabajo con la evidencia nueva de Trello.'),
+          prepared: null, receipt: null, retryAt: null,
+        });
+        return;
+      }
       if (!noChanges(receipt) || typeof receipt.pin !== 'string' || prepared?.pin !== receipt.pin ||
           !sameAdmission(prepared, job.card) || !isAbsolute(prepared.checkout ?? '') ||
           (resource !== null && (!isAbsolute(resource) || relative(resource, prepared.checkout) !== ''))) return;
@@ -262,19 +274,25 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
       return true;
     }
 
-    function archiveGuideAfterExit(job) {
-      if (!isExitedQaGuide(job) || readXGestionDelivery(stateDir, { ...job.card,
+    function archiveFinishedGuide(job) {
+      const blocked = isBlockedQaGuide(job);
+      if (!blocked && !isExitedQaGuide(job)) return false;
+      if ((blocked && (paused(job) || releases.some(release => release.matches(job)))) ||
+          readXGestionDelivery(stateDir, { ...job.card,
         pendingQaCommentId: job.prepared.pendingQaCommentId })) return false;
-      const stillOwns = current => current && !current.inLane && current.phase === 'prepared' &&
+      const stillOwns = current => current && (blocked ? isBlockedQaGuide(current) && !paused(current) : isExitedQaGuide(current)) &&
         current.resource === job.resource && current.prepared?.pin === job.prepared.pin;
       begin(job, async () => {
         const authorize = async () => !boardWarning && !authorityWarning && await verifyAuthority() &&
           stillOwns(journal.get(job.id));
-        const proof = await archiveExitedGuide({ stateDir, job, inspect: input => worker.inspect(input), authorize });
+        const archive = blocked ? archiveBlockedGuide : archiveExitedGuide;
+        let proof;
+        try { proof = await archive({ stateDir, job, inspect: input => worker.inspect(input), authorize }); }
+        catch { return; }
         const current = journal.get(job.id);
         if (proof && stillOwns(current)) save(current, {
-          ...waitFor('prepared', 'La guía del retest salió de Desarrollo y se archivó con su recibo.',
-            'La reserva de desarrollo está libre.'), resource: null,
+          ...(!blocked && waitFor('prepared', 'La guía del retest salió de Desarrollo y se archivó con su recibo.',
+            'La reserva de desarrollo está libre.')), resource: null,
           receipt: { ...current.receipt, archivedPreparation: proof },
         });
       });
@@ -383,7 +401,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
         for (const job of journal.all()) {
           if (pending.has(job.id) || starting.has(job.id) || releasing.has(job.id)) continue;
           if (freshScan && !authorityWarning && reconcileClosedDelivery(job)) continue;
-          if (freshScan && !authorityWarning && archiveGuideAfterExit(job)) continue;
+          if (freshScan && !authorityWarning && archiveFinishedGuide(job)) continue;
           const localRepair = localRepairAdoptions.find(adoption => adoption.matches(job));
           if (localRepair) {
             if (freshScan && !authorityWarning && !paused(job)) {
