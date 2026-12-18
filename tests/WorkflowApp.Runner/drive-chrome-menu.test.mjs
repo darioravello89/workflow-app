@@ -73,3 +73,64 @@ test('opens the expected Drive row menu by shortcut, actions button or context m
       { menu: 'file-information', clicks: [] },
     ]);
   });
+
+const focusHarness = String.raw`
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+Add-Type -TypeDefinition @'
+using System;
+public static class WorkflowDriveWindows {
+    public static IntPtr Window;
+    public static bool SetForegroundWindow(IntPtr owner) { Window = owner; return true; }
+    public static IntPtr GetForegroundWindow() { return Window; }
+}
+namespace Windows.Automation {
+    public class ElementNotAvailableException : Exception {}
+    public static class AutomationElement { public static string FocusedElement; }
+}
+namespace Windows.Forms {
+    public static class SendKeys {
+        public static string Sent;
+        public static void SendWait(string keys) { Sent = keys; }
+    }
+}
+'@
+$tokens = $null
+$errors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($env:WORKFLOW_DRIVE_MENU_SCRIPT, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+$definition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Invoke-RowActionsShortcut' }, $false)
+. ([scriptblock]::Create($definition.Extent.Text))
+
+function Names($element) { if ($element -eq $row) { 'XGestion2_Installer.exe Más acciones (Alt + A)' } }
+function Chrome-Window { 'window' }
+function Folder-IsCurrent($window) { return $window -eq 'window' }
+function Test-ControlWithin($element, $container) { return $element -eq 'selected-cell' -and $container -eq $row }
+function Select-FileRow($element) {
+    if ($element -ne $row) { throw 'Wrong shortcut target' }
+    $script:selected++
+    if ($case -eq 'selectable') { [Windows.Automation.AutomationElement]::FocusedElement = 'selected-cell' }
+}
+$row = @{ Current = @{ IsKeyboardFocusable = $false } }
+$windowHandle = [IntPtr]42
+$results = @(foreach ($case in @('already-focused', 'selectable', 'still-outside')) {
+    $script:selected = 0
+    [Windows.Forms.SendKeys]::Sent = $null
+    [Windows.Automation.AutomationElement]::FocusedElement = if ($case -eq 'already-focused') { 'selected-cell' } else { 'other-control' }
+    $opened = Invoke-RowActionsShortcut $row
+    [pscustomobject]@{ opened = $opened; selected = $selected; sent = [Windows.Forms.SendKeys]::Sent }
+})
+$results | ConvertTo-Json -Compress
+`;
+
+test('permits the Drive shortcut only after focus reaches the exact row or one of its cells',
+  { skip: process.platform !== 'win32' }, () => {
+    const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
+      Buffer.from(focusHarness, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true,
+      env: { ...process.env, WORKFLOW_DRIVE_MENU_SCRIPT: menuScript } });
+    assert.deepEqual(JSON.parse(result), [
+      { opened: true, selected: 0, sent: '%a' },
+      { opened: true, selected: 1, sent: '%a' },
+      { opened: false, selected: 1, sent: '' },
+    ]);
+  });

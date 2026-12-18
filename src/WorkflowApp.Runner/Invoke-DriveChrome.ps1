@@ -292,19 +292,26 @@ function Find-Chooser {
 }
 
 function Invoke-RowActionsShortcut($Row) {
-    if (!$Row.Current.IsKeyboardFocusable -or
-        !(Names $Row | Where-Object { $_ -imatch '(M.s acciones|More actions)\s*\(Alt\s*\+\s*A\)' })) {
+    if (!(Names $Row | Where-Object { $_ -imatch '(M.s acciones|More actions)\s*\(Alt\s*\+\s*A\)' })) {
         return $false
     }
     [void][WorkflowDriveWindows]::SetForegroundWindow($windowHandle)
     if ([WorkflowDriveWindows]::GetForegroundWindow() -ne $windowHandle -or !(Folder-IsCurrent (Chrome-Window))) {
         return $false
     }
-    try { $Row.SetFocus() }
-    catch [InvalidOperationException] { return $false }
-    catch [Windows.Automation.ElementNotAvailableException] { return $false }
     $focused = [Windows.Automation.AutomationElement]::FocusedElement
-    if (!(Test-ControlWithin $focused $Row) -or [WorkflowDriveWindows]::GetForegroundWindow() -ne $windowHandle) {
+    if (!(Test-ControlWithin $focused $Row)) {
+        if ($Row.Current.IsKeyboardFocusable) {
+            try { $Row.SetFocus() }
+            catch [InvalidOperationException] { return $false }
+            catch [Windows.Automation.ElementNotAvailableException] { return $false }
+        } else {
+            Select-FileRow $Row
+        }
+        $focused = [Windows.Automation.AutomationElement]::FocusedElement
+    }
+    if (!(Test-ControlWithin $focused $Row) -or [WorkflowDriveWindows]::GetForegroundWindow() -ne $windowHandle -or
+        !(Folder-IsCurrent (Chrome-Window))) {
         return $false
     }
     [Windows.Forms.SendKeys]::SendWait('%a')
