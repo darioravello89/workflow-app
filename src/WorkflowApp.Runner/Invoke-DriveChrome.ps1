@@ -146,6 +146,16 @@ function Folder-IsCurrent($Element) {
     return $false
 }
 
+function Test-ControlWithin($Element, $Container) {
+    $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+    $expected = $Container.GetRuntimeId() -join ','
+    for ($depth = 0; $depth -lt 14 -and $Element; $depth++) {
+        if (($Element.GetRuntimeId() -join ',') -ceq $expected) { return $true }
+        $Element = $walker.GetParent($Element)
+    }
+    return $false
+}
+
 function Click-Safe($Element, [IntPtr]$Owner, [switch]$Physical, [switch]$Right) {
     if (!$Element -or !$Element.Current.IsEnabled -or $Element.Current.IsOffscreen) {
         throw 'LIVE_DRIVE_CHROME_CONTROL'
@@ -173,14 +183,7 @@ function Click-Safe($Element, [IntPtr]$Owner, [switch]$Physical, [switch]$Right)
             throw 'LIVE_DRIVE_CHROME_FOREGROUND'
         }
         $hover = [Windows.Automation.AutomationElement]::FromPoint($point)
-        $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
-        $expected = $Element.GetRuntimeId() -join ','
-        $matched = $false
-        for ($depth = 0; $depth -lt 14 -and $hover; $depth++) {
-            if (($hover.GetRuntimeId() -join ',') -ceq $expected) { $matched = $true; break }
-            $hover = $walker.GetParent($hover)
-        }
-        if (!$matched) { throw 'LIVE_DRIVE_CHROME_STALE_CONTROL' }
+        if (!(Test-ControlWithin $hover $Element)) { throw 'LIVE_DRIVE_CHROME_STALE_CONTROL' }
         if (![WorkflowDriveWindows]::SetCursorPos($hit.X, $hit.Y)) { throw 'LIVE_DRIVE_CHROME_FOREGROUND' }
         $down = if ($Right) { 0x0008 } else { 0x0002 }
         $up = if ($Right) { 0x0010 } else { 0x0004 }
@@ -288,17 +291,39 @@ function Find-Chooser {
     }
 }
 
+function Invoke-RowActionsShortcut($Row) {
+    if (!$Row.Current.IsKeyboardFocusable -or
+        !(Names $Row | Where-Object { $_ -imatch '(M.s acciones|More actions)\s*\(Alt\s*\+\s*A\)' })) {
+        return $false
+    }
+    [void][WorkflowDriveWindows]::SetForegroundWindow($windowHandle)
+    if ([WorkflowDriveWindows]::GetForegroundWindow() -ne $windowHandle -or !(Folder-IsCurrent (Chrome-Window))) {
+        return $false
+    }
+    try { $Row.SetFocus() }
+    catch [InvalidOperationException] { return $false }
+    catch [Windows.Automation.ElementNotAvailableException] { return $false }
+    $focused = [Windows.Automation.AutomationElement]::FocusedElement
+    if (!(Test-ControlWithin $focused $Row) -or [WorkflowDriveWindows]::GetForegroundWindow() -ne $windowHandle) {
+        return $false
+    }
+    [Windows.Forms.SendKeys]::SendWait('%a')
+    return $true
+}
+
 function Open-FileMenu {
     $expandedMenu = Find-One (Chrome-Window) '^(Informaci.n del archivo|File information)(\b|$)' 'MenuItem'
     if ($expandedMenu) { return $expandedMenu }
     $row = Find-Row
     if (!$row -or $row.Current.IsOffscreen) { throw 'LIVE_DRIVE_CHROME_FILE_MENU' }
     if (!(Folder-IsCurrent (Chrome-Window))) { throw 'LIVE_DRIVE_CHROME_FILE_MENU' }
-    $actions = Find-One $row '^(M.s acciones|More actions)(?:\s*\(Alt\s*\+\s*A\))?$' 'Button'
-    if ($actions) {
-        Click-Safe $actions $windowHandle
-    } else {
-        Click-Safe (File-Cell $row) $windowHandle -Physical -Right
+    if (!(Invoke-RowActionsShortcut $row)) {
+        $actions = Find-One $row '^(M.s acciones|More actions)(?:\s*\(Alt\s*\+\s*A\))?$' 'Button'
+        if ($actions) {
+            Click-Safe $actions $windowHandle
+        } else {
+            Click-Safe (File-Cell $row) $windowHandle -Physical -Right
+        }
     }
     Wait-For { Find-One (Chrome-Window) '^(Informaci.n del archivo|File information)(\b|$)' 'MenuItem' } 5 'FILE_INFO'
 }
