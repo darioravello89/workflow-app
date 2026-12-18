@@ -25,7 +25,15 @@ function checkedTarget(target) {
   return { host, port, tlsServerName, directory, relativeDirectory };
 }
 
-function invoke(pythonExecutable, caPath, payload) {
+const defaultFtpsTimeoutMs = 30 * 60_000;
+
+export function ftpsOperationTimeoutMs({ kind, action }) {
+  // An installer upload also reads the temporary and final copies in the same process.
+  return kind === 'installer-ftps' && (action === 'apply' || action === 'replace-existing')
+    ? 60 * 60_000 : defaultFtpsTimeoutMs;
+}
+
+function invoke(pythonExecutable, caPath, payload, timeout = defaultFtpsTimeoutMs) {
   const env = { ...process.env };
   delete env.SSLKEYLOGFILE;
   delete env.SSL_CERT_FILE;
@@ -33,7 +41,7 @@ function invoke(pythonExecutable, caPath, payload) {
   if (caPath) env.SSL_CERT_FILE = caPath;
   return new Promise(resolve => {
     const child = execFile(pythonExecutable, ['-I', '-B', helper],
-      { windowsHide: true, timeout: 30 * 60_000, maxBuffer: 8192, env }, (error, stdout) => {
+      { windowsHide: true, timeout, maxBuffer: 8192, env }, (error, stdout) => {
         try { resolve(error ? null : JSON.parse(stdout)); }
         catch { resolve(null); }
       });
@@ -84,7 +92,8 @@ export function createLiveFtps({ pythonExecutable, publisherPath, envPath, caPat
 
   async function run(action) {
     const result = await invoke(pythonExecutable, caPath,
-      { action, publisherPath, envPath, artifact, profile, absentReply: absentReply ?? null, noClobberFeature, baseline });
+      { action, publisherPath, envPath, artifact, profile, absentReply: absentReply ?? null, noClobberFeature, baseline },
+      ftpsOperationTimeoutMs({ kind, action }));
     if (result?.state === 'applied' && result.sha256 === sha256 && result.sizeBytes === sizeBytes)
       return { state: 'applied', receipt: { operationId, digest: sha256, sizeBytes, path, targetKey, verification: 'RETR-SHA256' } };
     if (result?.state === 'absent' && action === 'observe') return { state: 'absent' };

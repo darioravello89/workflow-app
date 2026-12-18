@@ -8,7 +8,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { createLiveFtps, readLiveFtpsProfile } from '../../src/WorkflowApp.Runner/live-ftps.mjs';
+import * as liveFtps from '../../src/WorkflowApp.Runner/live-ftps.mjs';
+const { createLiveFtps, readLiveFtpsProfile } = liveFtps;
 
 const pythonExecutable = process.env.WORKFLOWAPP_FTPS_PYTHON;
 const openssl = process.env.WORKFLOWAPP_FTPS_OPENSSL;
@@ -60,6 +61,16 @@ async function fixture(t, mode) {
     'XSOFT_FTPS_JAR_DIR=/'].join('\n'));
   return { config, remote };
 }
+
+test('reserves time for installer upload and independent readback without lengthening probes or JAR writes', () => {
+  const timeout = liveFtps.ftpsOperationTimeoutMs;
+  assert.equal(typeof timeout, 'function');
+  assert.equal(timeout({ kind: 'installer-ftps', action: 'replace-existing' }), 60 * 60_000);
+  assert.equal(timeout({ kind: 'installer-ftps', action: 'apply' }), 60 * 60_000);
+  assert.equal(timeout({ kind: 'installer-ftps', action: 'observe' }), 30 * 60_000);
+  assert.equal(timeout({ kind: 'installer-ftps', action: 'profile' }), 30 * 60_000);
+  assert.equal(timeout({ kind: 'jar-ftps', action: 'replace-existing' }), 30 * 60_000);
+});
 
 test('validates purpose, artifact and target profile before opening FTPS', () => {
   const executable = process.execPath;
