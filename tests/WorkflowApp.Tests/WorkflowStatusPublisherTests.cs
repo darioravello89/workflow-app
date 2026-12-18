@@ -74,9 +74,11 @@ public sealed class WorkflowStatusPublisherTests
     }
 
     [Theory]
-    [InlineData("El checkout de esta rama está reservado por la tarjeta #25849.", true)]
-    [InlineData(@"El checkout de esta rama está reservado por C:\private\repo.", false)]
-    public async Task PostsTheReservationOwnerOnlyForTheKnownFormat(string blocker, bool knownReservation)
+    [InlineData("Espera de rama", "El checkout de esta rama está reservado por la tarjeta #25849.", true)]
+    [InlineData("Espera de rama", "El checkout de esta rama está reservado por otra tarjeta, fuera de Desarrollo.", true)]
+    [InlineData("Espera de rama", @"El checkout de esta rama está reservado por C:\private\repo.", false)]
+    [InlineData("Espera de publicación", @"C:\private\artifact.jar", false)]
+    public async Task PostsResourceWaitsWithoutReportingATechnicalBlock(string phase, string reason, bool knownReservation)
     {
         using var handler = new CaptureHandler();
         using var client = new HttpClient(handler);
@@ -84,8 +86,8 @@ public sealed class WorkflowStatusPublisherTests
         var now = DateTimeOffset.UtcNow;
         var card = Card("680000000000000000000001", now) with
         {
-            Phase = "Ingreso bloqueado",
-            Blocker = blocker,
+            Phase = phase,
+            Evidence = [new("Ejecutor de Workflow App", reason, now)],
             Pending = @"C:\private\repo"
         };
         Assert.True(publisher.Submit(new(now, null, [card], BaselineRead: true)));
@@ -94,15 +96,10 @@ public sealed class WorkflowStatusPublisherTests
         Assert.DoesNotContain("private", captured.Body);
         using var json = JsonDocument.Parse(captured.Body);
         var item = Assert.Single(json.RootElement.GetProperty("items").EnumerateArray());
-        if (knownReservation)
-        {
-            Assert.Equal("Bloqueada · Reserva de rama", item.GetProperty("phase").GetString());
-            Assert.Equal(blocker, item.GetProperty("blocker").GetString());
-        }
-        else
-        {
-            Assert.Equal(JsonValueKind.Null, item.GetProperty("blocker").ValueKind);
-        }
+        Assert.Equal(phase, item.GetProperty("phase").GetString());
+        Assert.Equal("Workflow App", item.GetProperty("owner").GetString());
+        Assert.Equal(JsonValueKind.Null, item.GetProperty("blocker").ValueKind);
+        if (knownReservation) Assert.Equal(reason, item.GetProperty("pending").GetString());
     }
 
     [Fact]
@@ -120,6 +117,28 @@ public sealed class WorkflowStatusPublisherTests
         Assert.Equal("Respuesta móvil pendiente", item.GetProperty("phase").GetString());
         Assert.Equal("Operador", item.GetProperty("owner").GetString());
         Assert.Equal(JsonValueKind.Null, item.GetProperty("blocker").ValueKind);
+    }
+
+    [Fact]
+    public async Task KeepsTechnicalFailuresVisibleWithoutForwardingLocalDetails()
+    {
+        using var handler = new CaptureHandler();
+        using var client = new HttpClient(handler);
+        await using var publisher = new WorkflowStatusPublisher(client, "fixture-token");
+        var now = DateTimeOffset.UtcNow;
+        var card = Card("680000000000000000000001", now) with
+        {
+            Phase = "Ingreso bloqueado",
+            Blocker = @"No se pudo verificar C:\private\repo."
+        };
+        Assert.True(publisher.Submit(new(now, null, [card], BaselineRead: true)));
+
+        var captured = await handler.Captured.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.DoesNotContain("private", captured.Body);
+        using var json = JsonDocument.Parse(captured.Body);
+        var item = Assert.Single(json.RootElement.GetProperty("items").EnumerateArray());
+        Assert.Equal("Ingreso bloqueado", item.GetProperty("phase").GetString());
+        Assert.Equal("Falta resolver el ingreso.", item.GetProperty("blocker").GetString());
     }
 
     [Theory]

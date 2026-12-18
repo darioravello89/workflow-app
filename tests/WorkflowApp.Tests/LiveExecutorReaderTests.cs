@@ -33,6 +33,37 @@ public sealed class LiveExecutorReaderTests
         finally { File.Delete(path); }
     }
 
+    [Theory]
+    [InlineData("waiting", "El checkout de esta rama está reservado por la tarjeta #25404.", "Espera de rama", false)]
+    [InlineData("waiting", "El checkout de esta rama está reservado por otra tarjeta, fuera de Desarrollo.", "Espera de rama", false)]
+    [InlineData("waiting", "Esta devolución espera el cierre de la publicación anterior.", "Espera de publicación", false)]
+    [InlineData("waiting", "La entrega vinculada todavía tiene pasos de publicación pendientes.", "Espera de publicación", false)]
+    [InlineData("waiting", "El checkout de esta rama aún no está identificado.", "Ingreso bloqueado", true)]
+    [InlineData("retry_wait", "No se pudo verificar la rama.", "Ingreso bloqueado", true)]
+    public async Task DistinguishesResourceWaitsFromFailures(string runnerPhase, string reason, string phase, bool blocked)
+    {
+        var path = Path.GetTempFileName();
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            const string next = "Workflow App vuelve a comprobar este ingreso.";
+            await File.WriteAllTextAsync(path, JsonSerializer.Serialize(new
+            {
+                schemaVersion = 1,
+                heartbeatAt = now,
+                cards = new[] { new { cardId = "fixture", entryActionId = "current-entry", phase = runnerPhase, reason, next } }
+            }));
+            var current = await new LiveExecutorReader(path, new History()).ReadAsync("fixture", now.AddMinutes(-1),
+                "current-entry", default);
+
+            Assert.Equal(phase, current.Phase);
+            Assert.Equal(blocked ? reason : null, current.Blocker);
+            Assert.Equal(blocked ? next : reason + " " + next, current.Pending);
+            Assert.Equal(reason, Assert.Single(current.Evidence).Summary);
+        }
+        finally { File.Delete(path); }
+    }
+
     [Fact]
     public async Task IdentifiesTheDeliveryBlockerOfAnAlreadyPreparedCorrection()
     {

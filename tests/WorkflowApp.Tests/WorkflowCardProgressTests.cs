@@ -26,6 +26,8 @@ public sealed class WorkflowCardProgressTests
 
     [Theory]
     [InlineData("En cola", "En cola", "Queued", 14)]
+    [InlineData("Espera de rama", "En espera · Rama", "Waiting", 14)]
+    [InlineData("Espera de publicación", "En espera · Publicación", "Waiting", 14)]
     [InlineData("Respuesta móvil pendiente", "Espera tu aprobación", "Approval", 14)]
     [InlineData("Desarrollo en tanda", "Desarrollo", "Development", 29)]
     [InlineData("Código publicado · artefacto pendiente", "Pendiente de entrega", "Waiting", 43)]

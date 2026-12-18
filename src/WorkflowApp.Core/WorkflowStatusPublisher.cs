@@ -3,7 +3,6 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Threading.Channels;
 
 namespace WorkflowApp.Core;
@@ -228,10 +227,14 @@ public sealed class WorkflowStatusPublisher : IAsyncDisposable
             "Respuesta móvil registrada" => new("Respuesta móvil registrada", "Conciliar la respuesta antes de continuar.", coordinator),
             "Pausa registrada" => new("Pausa registrada", "Esperar la reanudación autorizada.", "Operador",
                 "Pausa explícita de esta tarjeta."),
-            "Ingreso bloqueado" when card.Blocker is { } blocker &&
-                Regex.IsMatch(blocker, @"\AEl checkout de esta rama está reservado por (la tarjeta #[0-9]{4,9}|otra tarjeta)\.\z") =>
-                new("Bloqueada · Reserva de rama", "Workflow App vuelve a comprobar automáticamente si la rama quedó libre.",
-                    "Workflow App", blocker),
+            "Espera de rama" => new("Espera de rama",
+                card.Evidence.FirstOrDefault(item => item.Source == "Ejecutor de Workflow App" &&
+                    LiveExecutorReader.IsBranchWait(item.Summary))?.Summary ??
+                    "Workflow App vuelve a comprobar si la rama quedó libre.", "Workflow App"),
+            "Espera de publicación" => new("Espera de publicación",
+                "Workflow App retoma la tarjeta cuando verifique el cierre de la publicación anterior.", "Workflow App"),
+            "Ingreso bloqueado" => new("Ingreso bloqueado",
+                "Verificar el motivo del bloqueo en Workflow App.", "Workflow App", "Falta resolver el ingreso."),
             "En cola" => new("En cola", "Verificar si puede entrar en la próxima tanda.", coordinator),
             "Desarrollo · avance por confirmar" => new("Desarrollo · avance por confirmar",
                 "Conciliar el avance con el coordinador.", coordinator),

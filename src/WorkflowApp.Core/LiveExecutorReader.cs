@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace WorkflowApp.Core;
 
@@ -99,6 +100,11 @@ public sealed class LiveExecutorReader(string statusPath, ICoordinatorReader his
                 "paused" => new("Pausa registrada", next ?? "Esperar la reanudación autorizada.",
                     reason ?? "Pausa explícita de esta tarjeta.", Text(card, "responsible") ?? "Operador", at, [evidence],
                     PhaseStartedAt: stageAt, OperationalStep: Text(card, "operationalStep")),
+                "waiting" when IsBranchWait(reason) =>
+                    new("Espera de rama", next is null ? reason : $"{reason} {next}", null, owner, at, [evidence]),
+                "waiting" when reason is "Esta devolución espera el cierre de la publicación anterior." or
+                    "La entrega vinculada todavía tiene pasos de publicación pendientes." =>
+                    new("Espera de publicación", next is null ? reason : $"{reason} {next}", null, owner, at, [evidence]),
                 "waiting" or "retry_wait" or "blocked" or "uncertain" or "adopting" =>
                     new("Ingreso bloqueado", next, reason ?? "Falta verificar el trabajo local.", owner, at, [evidence]),
                 "queued" => new("En cola", next ?? "Asignar el próximo paso comprobado.", Text(root, "authorityWarning"),
@@ -112,6 +118,9 @@ public sealed class LiveExecutorReader(string statusPath, ICoordinatorReader his
             return null;
         }
     }
+
+    internal static bool IsBranchWait(string? reason) => reason is not null &&
+        Regex.IsMatch(reason, @"\AEl checkout de esta rama está reservado por (la tarjeta #[0-9]{4,9}|otra tarjeta)(, fuera de Desarrollo)?\.\z");
 
     private static string? Text(JsonElement row, string name, int maximumLength = 500) =>
         row.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String &&

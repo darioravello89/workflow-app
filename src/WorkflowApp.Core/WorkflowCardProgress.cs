@@ -72,6 +72,8 @@ public static class WorkflowProgress
         "Respuesta móvil registrada" => new("Respuesta registrada", "Waiting", 1),
         "Admisión registrada" => new("Admitida", "Queued", 1),
         "En cola" => new("En cola", "Queued", 1),
+        "Espera de rama" => new("En espera · Rama", "Waiting", 1),
+        "Espera de publicación" => new("En espera · Publicación", "Waiting", 1),
         "Cierre de tanda registrado" => new("Pase a QA por verificar", "Waiting", null),
         "Fuera de Desarrollo" => new("Fuera de Desarrollo", "Unknown", null),
         _ => Unconfirmed()
