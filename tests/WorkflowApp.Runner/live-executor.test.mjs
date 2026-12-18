@@ -98,6 +98,49 @@ test('una entrega cerrada por el operador libera la reserva histórica tras cote
   });
 });
 
+test('archiva la guía de un retest ya fuera de Desarrollo y libera el checkout siguiente', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-exited-guide-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const branch = 'release/189';
+  const previous = { ...card('1', branch), source: 'xgestion', pendingQaCommentId: null };
+  const next = { ...card('2', branch), source: 'xgestion' };
+  const checkout = join(stateDir, 'development');
+  const prepared = { cardId: previous.cardId, entryActionId: previous.entryActionId,
+    pendingQaCommentId: 'e'.repeat(24), branch, checkout, pin: 'c'.repeat(64), head: 'b'.repeat(40) };
+  const receipt = { pin: prepared.pin, files: [{ path: 'docs/qa-25694-qa11.md', change: '??', sha256: 'd'.repeat(64) }] };
+  const journal = openLiveJournal(join(stateDir, 'jobs.sqlite'));
+  journal.observe(scan(previous));
+  journal.transitions(jobKey(previous), { phase: 'prepared', resource: checkout, prepared, receipt }, previous.entryAt);
+  journal.close();
+  const proof = { pin: prepared.pin, path: join(stateDir, 'archived.md') };
+  const launched = [];
+  let canArchive = false;
+  await withLiveExecutor({
+    stateDir, routes: { [branch]: { checkout } }, trello: { scan: async () => scan(next) },
+    verifyAuthority: async () => true,
+    async archiveExitedGuide({ job, authorize }) {
+      assert.equal(job.id, jobKey(previous));
+      assert.equal(await authorize(), true);
+      return canArchive ? proof : null;
+    },
+    worker: { async prepare({ card }) { launched.push(card.cardId); return { checkout }; },
+      async run() { return result; } },
+    async action({ tick, read }) {
+      await tick();
+      assert.equal(read().find(job => job.id === jobKey(previous)).resource, checkout);
+      assert.deepEqual(launched, []);
+      canArchive = true;
+      await tick();
+      await tick();
+      const old = read().find(job => job.id === jobKey(previous));
+      assert.equal(old.resource, null);
+      assert.deepEqual(old.receipt.archivedPreparation, proof);
+      assert.deepEqual(old.receipt.files, receipt.files);
+      assert.deepEqual(launched, [next.cardId]);
+    },
+  });
+});
+
 test('un ingreso con una entrega en curso conserva su avance mientras otro checkout despacha', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-existing-delivery-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));

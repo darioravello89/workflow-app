@@ -4,6 +4,7 @@ import { isAbsolute, join, relative } from 'node:path';
 import { openLiveJournal, workerId } from './live-journal.mjs';
 import { withRecoveryLease } from './recovery.mjs';
 import { readXGestionDelivery } from './live-delivery.mjs';
+import { isExitedQaGuide, parkExitedQaGuide } from './live-exited-qa-guide.mjs';
 
 const waitFor = (phase, reason, next) => ({ phase, reason, next });
 const importing = 'adopting';
@@ -57,6 +58,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
   inspectAdoption, verifyAuthority, releases = [], approvals, backendEvidenceResumes = [], localRepairAdoptions = [],
   preparationDeferrals = new Set(),
   queuePolicy = {},
+  archiveExitedGuide = parkExitedQaGuide,
   clock = () => new Date().toISOString(), action }) {
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   return withRecoveryLease(join(stateDir, 'authority.sqlite'), async () => {
@@ -260,6 +262,25 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
       return true;
     }
 
+    function archiveGuideAfterExit(job) {
+      if (!isExitedQaGuide(job) || readXGestionDelivery(stateDir, { ...job.card,
+        pendingQaCommentId: job.prepared.pendingQaCommentId })) return false;
+      const stillOwns = current => current && !current.inLane && current.phase === 'prepared' &&
+        current.resource === job.resource && current.prepared?.pin === job.prepared.pin;
+      begin(job, async () => {
+        const authorize = async () => !boardWarning && !authorityWarning && await verifyAuthority() &&
+          stillOwns(journal.get(job.id));
+        const proof = await archiveExitedGuide({ stateDir, job, inspect: input => worker.inspect(input), authorize });
+        const current = journal.get(job.id);
+        if (proof && stillOwns(current)) save(current, {
+          ...waitFor('prepared', 'La guía del retest salió de Desarrollo y se archivó con su recibo.',
+            'La reserva de desarrollo está libre.'), resource: null,
+          receipt: { ...current.receipt, archivedPreparation: proof },
+        });
+      });
+      return true;
+    }
+
     function followBackendEvidence(job, resume) {
       if (followingEvidence.has(job.id)) return;
       function report(state) {
@@ -362,6 +383,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
         for (const job of journal.all()) {
           if (pending.has(job.id) || starting.has(job.id) || releasing.has(job.id)) continue;
           if (freshScan && !authorityWarning && reconcileClosedDelivery(job)) continue;
+          if (freshScan && !authorityWarning && archiveGuideAfterExit(job)) continue;
           const localRepair = localRepairAdoptions.find(adoption => adoption.matches(job));
           if (localRepair) {
             if (freshScan && !authorityWarning && !paused(job)) {
