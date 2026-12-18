@@ -424,6 +424,7 @@ export function createManagedQaProvider({
   getQaEnvironment = () => readQaEnvironment(qaEnvPath),
   getTrelloAuthorization = trelloAuthorization,
   fetchImpl = fetch,
+  previousQueuePriorities,
 } = {}) {
   async function trello(path, query = {}, method = 'GET') {
     const url = new URL(`https://api.trello.com/1/${path}`);
@@ -498,19 +499,27 @@ export function createManagedQaProvider({
         card.idList === laneId && card.closed === false && Array.isArray(card.labels)))
         throw new Error('No se pudo verificar la lista de QA.');
       const priorities = plan.queuePriorityProofs ?? {};
+      const missing = cards.filter(card => !labelPriority(card.labels) && !Object.hasOwn(priorities, card.id));
+      const prior = missing.length && previousQueuePriorities
+        ? await previousQueuePriorities(missing.map(card => card.id)) : new Map();
       const rows = await Promise.all(cards.map(async card => {
         const labels = plan.product === 'portal' ? portalQaPriority(card.labels, card.name) :
           { branch: labelBranch(card.labels), priorityKind: labelPriority(card.labels) };
         const { branch } = labels;
         let { priorityKind } = labels;
         const proof = Object.hasOwn(priorities, card.id) ? priorities[card.id] : null;
-        if (proof) {
+        const previous = !priorityKind ? prior.get(card.id) ?? [] : [];
+        if (proof || previous.length) {
           const history = await actions(card.id);
           const guide = history.find(row => row.type === 'commentCard' &&
             qaGuide.test(commentBody(actionText(row)) ?? actionText(row)));
-          if (guide?.id !== proof.qaCommentId || branch !== proof.branch || !priority.has(proof.priorityKind))
+          const matchesGuide = candidate => guide?.id === candidate.qaCommentId &&
+            branch === candidate.branch && priority.has(candidate.priorityKind);
+          if (proof && !matchesGuide(proof))
             throw new Error('Cambió la evidencia de prioridad de la cola QA.');
-          priorityKind = proof.priorityKind;
+          const verified = new Set(previous.filter(matchesGuide).map(candidate => candidate.priorityKind));
+          if (proof) priorityKind = proof.priorityKind;
+          else if (verified.size === 1) [priorityKind] = verified;
         }
         const feature = !priorityKind && card.labels.some(label => /^(?:new feature|mejora)$/i.test(normalize(label.name)));
         return { id: card.id, pos: card.pos, branch, priorityKind, ...(feature && { feature }) };

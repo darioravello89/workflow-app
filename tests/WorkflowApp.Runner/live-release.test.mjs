@@ -1,10 +1,54 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createReceiptProvider, openLiveRelease } from '../../src/WorkflowApp.Runner/live-release.mjs';
+import { advanceLiveDelivery } from '../../src/WorkflowApp.Runner/live-delivery.mjs';
+import { previousXGestionQueuePriorities } from '../../src/WorkflowApp.Runner/live-release-adapters.mjs';
+
+test('derives a previous QA priority only from an exact closed delivery and its registered plan', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'workflow-qa-priority-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const cardId = '1'.repeat(24);
+  const entryActionId = '2'.repeat(24);
+  const qaListId = '3'.repeat(24);
+  const otherListId = '4'.repeat(24);
+  const commentId = '5'.repeat(24);
+  const qaReturnId = '6'.repeat(24);
+  const branch = 'release/189';
+  const commit = 'a'.repeat(40);
+  const sha256 = 'b'.repeat(64);
+  const readbacks = { commit, sha256, branch, sizeBytes: 1 };
+  const scope = { cardId, entryActionId, qaListId, branch, commit, qaCommentId: qaReturnId,
+    owner: 'qa-priority-fixture', targets: { 'jar-drive': 'existing-drive-id', 'jar-ftps': '2.02.189.jar' } };
+  const save = (path, data) => writeFile(path, JSON.stringify(data));
+  const configs = join(root, 'xgestion-deliveries');
+  await mkdir(configs);
+  await save(join(root, 'executor.json'), { xgestionDeliveries: ['prior.json'] });
+  await save(join(configs, 'prior.json'), { cardId, entryActionId, qaReturnId, branch,
+    qa: { qaListId, priorityKind: 'bugfix' } });
+  let moved = false;
+  const provider = { async observe(step) {
+    if (step === 'qa-move' && !moved) return { state: 'unknown' };
+    const destination = scope.targets[step];
+    const receipt = destination ? { ...readbacks, destination, readBackVerified: true }
+      : { ...readbacks, cardId, entryActionId, commentId, listId: qaListId, position: 1 };
+    return { state: 'applied', receipt };
+  } };
+  await advanceLiveDelivery({ stateDir: root, scope, provider });
+  assert.deepEqual(await previousXGestionQueuePriorities(root, qaListId, [cardId]), new Map());
+  moved = true;
+  await advanceLiveDelivery({ stateDir: root, scope, provider });
+  assert.deepEqual(await previousXGestionQueuePriorities(root, qaListId, [cardId]), new Map([
+    [cardId, [{ qaCommentId: commentId, branch, priorityKind: 'bugfix' }]],
+  ]));
+  assert.deepEqual(await previousXGestionQueuePriorities(root, otherListId, [cardId]), new Map());
+  await save(join(configs, 'prior.json'), { cardId, entryActionId, qaReturnId: commentId, branch,
+    qa: { qaListId, priorityKind: 'bugfix' } });
+  assert.deepEqual(await previousXGestionQueuePriorities(root, qaListId, [cardId]), new Map());
+});
 
 test('adopts sealed bytes only with the matching freeze and a positive final validation', async t => {
   const root = await mkdtemp(join(tmpdir(), 'workflow-release-receipts-'));

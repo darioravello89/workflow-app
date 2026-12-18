@@ -100,6 +100,42 @@ test('blocks an LTS client improvement when a generic LTS feature or unknown lab
   }
 });
 
+test('keeps a previously verified QA priority when the card only has an analysis label', async () => {
+  const { plan } = fixture();
+  const other = id('1');
+  const prior = { qaCommentId: id('2'), branch: 'release/189', priorityKind: 'bugfix' };
+  let latest = prior.qaCommentId;
+  const receipts = [prior];
+  const provider = createManagedQaProvider({
+    getTrelloAuthorization: async () => 'test',
+    previousQueuePriorities: async cardIds => {
+      assert.deepEqual(cardIds, [other]);
+      return new Map([[other, receipts]]);
+    },
+    async fetchImpl(input) {
+      const path = new URL(input).pathname;
+      if (path.endsWith('/cards')) return Response.json([
+        { id: other, idBoard: plan.boardId, idList: plan.qaListId, pos: 10, closed: false,
+          labels: [{ name: 'ANÁLISIS' }, { name: 'v189' }] },
+      ]);
+      if (path.endsWith('/actions')) return Response.json([
+        { id: latest, type: 'commentCard', date: '2026-12-18T22:00:00.000Z',
+          data: { text: '\x60\x60\x60text\nQA Manual — Iteración 8\n\nGuía vigente\n\x60\x60\x60' } },
+      ]);
+      return Response.json({ id: plan.qaListId, idBoard: plan.boardId, name: plan.qaListName, closed: false });
+    },
+  });
+  const bugfix = { ...plan, branch: 'release/189' };
+  const verified = await provider.inspectLane(bugfix);
+  assert.equal(verified.cards[0].priorityKind, 'bugfix');
+  assert.equal(lanePlacement(verified, bugfix).state, 'absent');
+  receipts.push({ ...prior, priorityKind: 'internal' });
+  assert.equal(lanePlacement(await provider.inspectLane(bugfix), bugfix).reason, 'prioridad-qa-no-verificada');
+  receipts.pop();
+  latest = id('3');
+  assert.equal(lanePlacement(await provider.inspectLane(bugfix), bugfix).reason, 'prioridad-qa-no-verificada');
+});
+
 test('reconciles separately after uncertain POST and PUT and preserves the existing higher tie', async () => {
   const f = fixture();
   const steps = createQaSteps({ ...f, authorize: async scope => assert.deepEqual(scope, f.scope) ?? true });

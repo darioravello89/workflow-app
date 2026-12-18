@@ -8,6 +8,7 @@ import { createChromeDriveWriter } from './live-drive-chrome.mjs';
 import { createLiveFtps, readLiveFtpsProfile } from './live-ftps.mjs';
 import { createXGestionInstaller } from './live-installer.mjs';
 import { createManagedQaProvider, createQaSteps, qaPlanFingerprint } from './live-qa.mjs';
+import { readXGestionDelivery } from './live-delivery.mjs';
 
 const unavailable = { state: 'unknown' };
 const input = name => name.startsWith('installer-') ? 'installer-seal' : 'jar-seal';
@@ -16,6 +17,29 @@ const verified = receipt => ({ state: 'applied', receipt });
 async function privateJson(path) {
   if (!isAbsolute(path ?? '')) throw new Error('LIVE_RELEASE_PRIVATE_CONFIG_REQUIRED');
   return JSON.parse((await readFile(path, 'utf8')).replace(/^\uFEFF/, ''));
+}
+
+export async function previousXGestionQueuePriorities(stateDir, qaListId, cardIds) {
+  const prior = new Map();
+  const selected = new Set(cardIds);
+  const config = await privateJson(join(stateDir, 'executor.json')).catch(() => null);
+  if (!Array.isArray(config?.xgestionDeliveries)) return prior;
+  for (const file of config.xgestionDeliveries) {
+    if (typeof file !== 'string' || !/^[a-z0-9_-]+\.json$/.test(file)) continue;
+    const plan = await privateJson(join(stateDir, 'xgestion-deliveries', file)).catch(() => null);
+    if (!selected.has(plan?.cardId) || plan.qa?.qaListId !== qaListId ||
+        !['bugfix', 'client', 'internal'].includes(plan.qa?.priorityKind)) continue;
+    const delivered = readXGestionDelivery(stateDir, {
+      source: 'xgestion', cardId: plan.cardId, entryActionId: plan.entryActionId, branch: plan.branch,
+      pendingQaCommentId: plan.qaReturnId,
+    });
+    if (!delivered?.closed || delivered.listId !== qaListId) continue;
+    const proof = { qaCommentId: delivered.commentId, branch: delivered.branch, priorityKind: plan.qa.priorityKind };
+    const existing = prior.get(plan.cardId) ?? [];
+    existing.push(proof);
+    prior.set(plan.cardId, existing);
+  }
+  return prior;
 }
 
 function containsNovelty(document, title) {
@@ -135,7 +159,9 @@ export async function releaseAdapters({ plan, stateDir, powershell, verifyAuthor
       if (qaPlan[field] !== plan.scope[field]) throw new Error('LIVE_RELEASE_QA_MISMATCH');
     const req = createRequire(join(await realpath(plan.drive.packageRoot), 'package.json'));
     const archive = req('yauzl');
-    const provider = createManagedQaProvider(plan.qa.provider ?? {});
+    const provider = createManagedQaProvider({ ...plan.qa.provider,
+      previousQueuePriorities: cardIds => previousXGestionQueuePriorities(stateDir, qaPlan.qaListId, cardIds),
+    });
     let checkedSha;
     async function steps(evidence, canPublishBaseline = false) {
       const jar = evidence.get('jar-seal');
