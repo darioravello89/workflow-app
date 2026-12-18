@@ -145,14 +145,16 @@ function verifiedState(remote, question, scope, recorded) {
     'Revisar la consulta vigente en XPortal.');
 }
 
-export function createLiveApprovals({ envPath, verifyAuthority, fetchImpl = fetch, decisionPlans = [] }) {
+export function createLiveApprovals({ envPath, verifyAuthority, fetchImpl = fetch, decisionPlans = [], loadDecisionPlans }) {
+  let plansVerified = true;
+
   function admissionPlans(job) {
     return decisionPlans.filter(plan => plan.cardId === job.card?.cardId &&
       plan.entryActionId === job.card?.entryActionId);
   }
 
   function hasPreparedDecision(job) {
-    return admissionPlans(job).some(plan => plan.preparedFilesSha256 !== undefined);
+    return !plansVerified || admissionPlans(job).some(plan => plan.preparedFilesSha256 !== undefined);
   }
 
   function decisionFor(job) {
@@ -190,13 +192,23 @@ export function createLiveApprovals({ envPath, verifyAuthority, fetchImpl = fetc
   }
 
   return {
+    async refreshDecisionPlans() {
+      if (!loadDecisionPlans) return;
+      try {
+        decisionPlans = await loadDecisionPlans();
+        plansVerified = true;
+      } catch {
+        plansVerified = false;
+      }
+    },
     hasDecision(job) {
-      return admissionPlans(job).some(plan => plan.preparedFilesSha256 === undefined && plan.workerPin === job.prepared?.pin);
+      return plansVerified &&
+        admissionPlans(job).some(plan => plan.preparedFilesSha256 === undefined && plan.workerPin === job.prepared?.pin);
     },
     hasPreparedDecision,
     hasVerifiedPreparedApproval(job) {
       const recorded = job.receipt?.approval;
-      if (!hasPreparedDecision(job) || recorded?.state !== 'answered' || recorded.decision !== 'approve' ||
+      if (!plansVerified || !hasPreparedDecision(job) || recorded?.state !== 'answered' || recorded.decision !== 'approve' ||
           !Number.isFinite(Date.parse(recorded.answeredAt))) return false;
       try {
         const { question } = questionFor(job, decisionFor(job));
@@ -207,6 +219,9 @@ export function createLiveApprovals({ envPath, verifyAuthority, fetchImpl = fetc
     },
     async check(job) {
       try {
+        if (!plansVerified)
+          throw new ApprovalError('No se pudo verificar la configuración vigente de prototipos.',
+            'Workflow App volverá a leer los planes de decisión antes de continuar.');
         const { question, legacy } = questionFor(job, decisionFor(job));
         const recorded = job.receipt.approval;
         const { evidenceSha256, branch } = job.prepared;

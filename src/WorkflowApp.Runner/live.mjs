@@ -51,7 +51,8 @@ async function run() {
       [...flags].some(flag => !['--once', '--verify-configuration'].includes(flag)) || !process.env.SystemRoot)
     throw new Error('LIVE_UNSUPPORTED_HOST');
   const stateDir = await realpath(join(local, 'live'));
-  const config = await json(join(stateDir, 'executor.json'));
+  const configPath = join(stateDir, 'executor.json');
+  const config = await json(configPath);
   if (config.schemaVersion !== 1 || config.localPreparation !== true || config.publicationAuthorized !== false)
     throw new Error('LIVE_CONFIG_AUTHORITY_REQUIRED');
   const queuePolicy = readQueuePolicy(config.queuePolicy);
@@ -92,6 +93,12 @@ async function run() {
   const approvals = config.mobileApprovals === true ? createLiveApprovals({
     envPath: join(homedir(), '.config', 'trello-mcp', 'qa.env'), verifyAuthority,
     decisionPlans: await loadLiveDecisionPlans(stateDir, config.decisionPlans),
+    async loadDecisionPlans() {
+      const current = await json(configPath);
+      if (current.schemaVersion !== 1 || current.localPreparation !== true || current.publicationAuthorized !== false ||
+          current.mobileApprovals !== true) throw new Error('LIVE_CONFIG_AUTHORITY_REQUIRED');
+      return loadLiveDecisionPlans(stateDir, current.decisionPlans);
+    },
   }) : undefined;
   const reader = createTrelloReader({ configPath: join(local, 'pilot.local.json'), qaCorrections: config.qaCorrections });
   const plannedNovelties = new Map();
@@ -209,6 +216,7 @@ async function run() {
     verifyAuthority,
     async action({ tick }) {
       do {
+        await approvals?.refreshDecisionPlans();
         await tick();
         if (flags.has('--once')) break;
         await setTimeout(30_000, undefined, { signal: stopping.signal }).catch(error => {

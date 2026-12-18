@@ -52,7 +52,7 @@ async function fixture(t, options = {}) {
   const calls = [];
   const remote = new Map();
   const adapter = createLiveApprovals({ envPath, verifyAuthority: options.verifyAuthority ?? (async () => true),
-    decisionPlans: options.decisionPlans,
+    decisionPlans: options.decisionPlans, loadDecisionPlans: options.loadDecisionPlans,
     async fetchImpl(input, request) {
       const url = new URL(input);
       assert.equal(url.origin, 'https://backend.xsoft-sistemas.com');
@@ -139,6 +139,42 @@ test('publishes and rechecks a pinned decision for a blocked first iteration', a
   assert.equal(approved.approvedDefinition.approval.decision, 'approve');
   assert.equal(approved.approvedDefinition.evidenceSha256, job.prepared.evidenceSha256);
   assert.equal(calls.filter(x => x.method === 'POST').length, 1);
+});
+
+test('picks up a visual approval plan added while the runner is active', async t => {
+  const { job, plan } = decision();
+  job.receipt.proposal = { requiresVisualApproval: true };
+  let configured = [];
+  const { adapter, calls, remote } = await fixture(t, { loadDecisionPlans: async () => configured });
+  assert.equal((await adapter.check(job)).phase, 'approval_blocked');
+  assert.equal(calls.length, 0);
+
+  configured = [plan];
+  await adapter.refreshDecisionPlans();
+  assert.equal(adapter.hasDecision(job), true);
+  const pending = await adapter.check(job);
+  assert.equal(pending.phase, 'approval_pending');
+  assert.equal(calls.filter(call => call.method === 'POST').length, 1);
+
+  const row = remote.get(pending.approval.key);
+  row.state = 'answered';
+  row.answeredAt = '2026-12-18T21:00:00.000Z';
+  row.answer = { decision: 'approve', comment: '' };
+  job.receipt.approval = pending.approval;
+  await adapter.refreshDecisionPlans();
+  assert.equal((await adapter.check(job)).phase, 'approval_approved');
+  assert.equal(calls.filter(call => call.method === 'POST').length, 1);
+});
+
+test('holds prepared reviews while updated visual approval plans cannot be verified', async t => {
+  const { job, plan } = decision('qa-correction');
+  const { adapter, calls } = await fixture(t, { decisionPlans: [plan],
+    loadDecisionPlans: async () => { throw new Error('partial config write'); } });
+  await adapter.refreshDecisionPlans();
+  assert.equal(adapter.hasPreparedDecision(job), true);
+  assert.equal(adapter.hasVerifiedPreparedApproval(job), false);
+  assert.equal((await adapter.check(job)).phase, 'approval_blocked');
+  assert.equal(calls.length, 0);
 });
 
 test('uses the latest QA receipt and normalized images for a decision', async t => {
