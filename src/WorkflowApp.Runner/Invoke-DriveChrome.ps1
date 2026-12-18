@@ -294,7 +294,12 @@ function Open-FileMenu {
     $row = Find-Row
     if (!$row -or $row.Current.IsOffscreen) { throw 'LIVE_DRIVE_CHROME_FILE_MENU' }
     if (!(Folder-IsCurrent (Chrome-Window))) { throw 'LIVE_DRIVE_CHROME_FILE_MENU' }
-    Click-Safe (File-Cell $row) $windowHandle -Physical -Right
+    $actions = Find-One $row '^(M.s acciones|More actions)(?:\s*\(Alt\s*\+\s*A\))?$' 'Button'
+    if ($actions) {
+        Click-Safe $actions $windowHandle
+    } else {
+        Click-Safe (File-Cell $row) $windowHandle -Physical -Right
+    }
     Wait-For { Find-One (Chrome-Window) '^(Informaci.n del archivo|File information)(\b|$)' 'MenuItem' } 5 'FILE_INFO'
 }
 
