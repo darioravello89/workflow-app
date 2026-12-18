@@ -81,7 +81,7 @@ export function prepareQaDelivery(plan, artifacts) {
       !sha.test(plan.qaPlanHash ?? '') || !branchName.test(plan.branch ?? '') || !commitId.test(plan.commit ?? '') ||
       !priority.has(plan.priorityKind) || !plainLine(plan.noveltyTitle))
     throw new Error('El alcance administrado de QA no está verificado.');
-  const { jar, drive, ftps } = artifacts ?? {};
+  const { jar, drive, ftps, archive } = artifacts ?? {};
   if (!jar || jar.branch !== plan.branch || jar.commit !== plan.commit || !sha.test(jar.sha256 ?? '') ||
       !Number.isSafeInteger(jar.sizeBytes) || jar.sizeBytes <= 0 || !plainLine(jar.name) ||
       jar.noveltyVerified !== true || jar.noveltyTitle !== plan.noveltyTitle ||
@@ -89,6 +89,12 @@ export function prepareQaDelivery(plan, artifacts) {
       !driveUrl(drive.url) || !plainLine(drive.revision) || !plainLine(ftps.path, 500) ||
       !ftps.path.startsWith('/') || /[@?#]/.test(ftps.path))
     throw new Error('Falta verificar el mismo SHA y tamaño del artefacto y la novedad en Drive y FTPS.');
+  if (plan.historicalRetest && (initial || !verifiedArtifact(archive, jar) || !driveUrl(archive.url) ||
+      !plainLine(archive.revision) || new URL(archive.url).pathname.split('/')[3] === new URL(drive.url).pathname.split('/')[3]))
+    throw new Error('La guía requiere una copia histórica de Drive con el mismo SHA y tamaño.');
+  const destinations = plan.historicalRetest
+    ? [`Drive (copia de esta entrega): ${archive.url}`]
+    : [`Drive: ${drive.url}`, `FTPS: ${ftps.path}`];
   const guide = normalize(plan.guide);
   if (!guide || guide.length > 12_000 || guide.includes(fences) || /^QA Manual\b/i.test(guide))
     throw new Error('La guía debe contener texto plano y no superar el presupuesto del Backend QA.');
@@ -97,7 +103,7 @@ export function prepareQaDelivery(plan, artifacts) {
     'QA Manual', '', initial ? 'Primera entrega a QA' : 'Correctivo de QA', `Entrega: ${deliveryKey}`,
     ...(initial ? [] : [`Devolución: ${plan.qaReturnId}`]), `Rama: ${plan.branch}`, `Commit: ${plan.commit}`, '',
     `JAR: ${jar.name}, ${jar.sizeBytes} bytes`, `SHA-256: ${jar.sha256}`,
-    `Drive: ${drive.url}`, `FTPS: ${ftps.path}`, `Novedad verificada en el JAR: ${plan.noveltyTitle}`, '',
+    ...destinations, `Novedad verificada en el JAR: ${plan.noveltyTitle}`, '',
     guide,
   ].join('\n');
   if (qaManual.length > 14_500) throw new Error('La guía completa excede el límite de QA.');

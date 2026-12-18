@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
-import { createManagedQaProvider, createQaSteps, lanePlacement, qaPlanFingerprint } from '../../src/WorkflowApp.Runner/live-qa.mjs';
+import { createManagedQaProvider, createQaSteps, lanePlacement, prepareQaDelivery, qaPlanFingerprint } from '../../src/WorkflowApp.Runner/live-qa.mjs';
 
 const id = char => char.repeat(24);
 const branch = 'release/189-lts';
@@ -55,6 +55,22 @@ function fixture({ qaRevision = 1, priorIteration = 5 } = {}) {
   };
   return { plan, artifacts, scope, card, context, lane, calls, provider };
 }
+
+test('a historical retest links only the independently verified copy of the exact JAR', () => {
+  const { plan, artifacts } = fixture();
+  const oldRelease = { ...plan, historicalRetest: true };
+  const archive = { ...artifacts.drive, url: 'https://drive.google.com/file/d/archivo-qa/view' };
+  for (const invalid of [undefined, artifacts.drive, { ...archive, url: artifacts.drive.url.replace('/view', '/preview') },
+    { ...archive, sha256: '0'.repeat(64) },
+    { ...archive, downloadVerified: false }]) {
+    assert.throws(() => prepareQaDelivery(oldRelease, { ...artifacts, archive: invalid }), /copia histórica/);
+  }
+  const guide = prepareQaDelivery(oldRelease, { ...artifacts, archive }).qaManual;
+  assert.ok(guide.includes(archive.url));
+  assert.ok(guide.includes(archive.sha256));
+  assert.ok(!guide.includes(artifacts.drive.url));
+  assert.ok(!guide.includes(artifacts.ftps.path));
+});
 
 test('places an LTS client improvement above generic features with a later or missing branch', async () => {
   const f = fixture();
