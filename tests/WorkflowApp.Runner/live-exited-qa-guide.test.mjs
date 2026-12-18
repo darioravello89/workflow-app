@@ -6,6 +6,11 @@ import { join, relative } from 'node:path';
 import test from 'node:test';
 import { parkExitedQaGuide } from '../../src/WorkflowApp.Runner/live-exited-qa-guide.mjs';
 
+test('el instalador del ejecutor incluye el módulo que archiva guías', async () => {
+  const installer = await readFile(new URL('../../scripts/Install-WorkflowRunner.ps1', import.meta.url), 'utf8');
+  assert.match(installer, /\$runtime = @\([\s\S]*?'live-exited-qa-guide\.mjs'[\s\S]*?\)\s*\$files =/);
+});
+
 async function fixture(t, names = ['qa-25694-qa11.md']) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'workflow-qa-guide-')));
   t.after(() => rm(root, { recursive: true, force: true }));

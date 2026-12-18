@@ -31,7 +31,7 @@ foreach ($folder in (Split-Path -Parent $destination), $destination) {
 }
 
 New-Item -ItemType Directory -Path $destination -Force | Out-Null
-$runtime = @('live.mjs', 'live-executor.mjs', 'live-journal.mjs', 'live-adoption.mjs', 'live-local-repair.mjs', 'live-trello.mjs', 'live-qa-pdf.mjs',
+$runtime = @('live.mjs', 'live-executor.mjs', 'live-exited-qa-guide.mjs', 'live-journal.mjs', 'live-adoption.mjs', 'live-local-repair.mjs', 'live-trello.mjs', 'live-qa-pdf.mjs',
     'live-worker.mjs', 'live-approvals.mjs', 'live-decision-plans.mjs', 'live-delivery.mjs', 'live-release.mjs', 'live-release-adapters.mjs', 'live-drive.mjs', 'live-drive-api.mjs',
     'live-build.mjs', 'live-installer.mjs', 'live-ftps.mjs', 'live-ftps.py', 'live-qa.mjs', 'live-xgestion.mjs', 'live-xgestion-integrate.mjs',
     'live-backend.mjs', 'live-backend-qa.mjs', 'live-backend-evidence.mjs', 'backend-pdf-replay.cjs',
