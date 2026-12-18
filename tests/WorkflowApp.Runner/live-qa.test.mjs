@@ -150,6 +150,31 @@ test('reconciles separately after uncertain POST and PUT and preserves the exist
   assert.deepEqual(f.lane.map(item => item.id), [id('1'), id('2'), f.plan.cardId, id('3')]);
 });
 
+test('retries a desktop QA move only after checking that the guided card is still at the same admission', async () => {
+  const f = fixture();
+  const move = f.provider.move;
+  let attempts = 0;
+  f.provider.move = async options => {
+    if (++attempts === 1) throw new Error('lost response before application');
+    return move(options);
+  };
+  const steps = createQaSteps({ ...f, authorize: async () => true });
+  await steps.applyQaComment();
+  assert.equal((await steps.applyQaMove()).reason, 'movimiento-enviado-sin-confirmacion');
+  assert.equal((await steps.observeQaMove()).safeToRetry, true);
+
+  f.card.entryActionId = id('7');
+  assert.equal((await steps.observeQaMove()).state, 'unknown');
+  await assert.rejects(steps.applyQaMove(), /guía o el destino/);
+  assert.equal(attempts, 1);
+
+  f.card.entryActionId = f.plan.entryActionId;
+  assert.equal((await steps.applyQaMove()).state, 'verified');
+  assert.equal((await steps.applyQaMove()).state, 'verified');
+  assert.equal(attempts, 2);
+  assert.deepEqual(f.calls, ['publish', 'move']);
+});
+
 test('reuses a QA baseline at revision zero and adds the next managed iteration for its verified return', async () => {
   const f = fixture({ qaRevision: 0, priorIteration: 1 });
   f.context.qa.currentPlan.cases = [{ id: 'E1.1', outcome: 'passed' }];

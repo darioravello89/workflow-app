@@ -280,6 +280,9 @@ export function createManagedQaSteps({ plan, deliveryKey, qaManual, scope, provi
       }
       if (placement.state !== 'absent' || placement.moved !== (card.listId === plan.qaListId))
         return unknown('lista-y-posicion-qa-no-concordantes');
+      // An exact desktop admission still in Development can repeat the verified list transition.
+      if (!backend && plan.product !== 'portal' && card.listId === plan.sourceListId)
+        return { ...placement, safeToRetry: true };
       return placement;
     } catch {
       return unknown('lectura-destino-qa-no-disponible');
