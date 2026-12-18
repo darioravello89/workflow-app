@@ -519,6 +519,21 @@ test('retoma el informe de la PC receptora como una nueva entrada después de pe
   assert.equal(result.branch, 'release/189');
 });
 
+test('atribuye un informe QA con encabezado Iteración y descarta la guía de entrega', async t => {
+  const cardId = id(10);
+  const report = '## **QA – Iteración 8**\n\nSHA-256 OK.\n**E2.1.3 NO OK:** la vista previa rechaza el rollo largo.';
+  const guide = '```text\nQA Manual — Iteración 8\nVerificar la observación anterior.\n```';
+  const reader = await mockReader(t, url => url.pathname.includes('/lists/')
+    ? json([card(cardId, { name: '25404 - Etiquetas', labels: [{ id: id(111), name: 'v189' }] })])
+    : json([move(cardId, 50, qa, lane), comment(cardId, 49, report), move(cardId, 47, lane, qa),
+      comment(cardId, 46, guide), create(cardId, 41, lane)]));
+  const [result] = (await reader.scan()).cards;
+  assert.equal(result.kind, 'qa-correction');
+  assert.equal(result.entryActionId, id(50));
+  assert.equal(result.pendingQaCommentId, id(49));
+  assert.equal(result.qaEvidence, report);
+});
+
 test('keeps the latest inconclusive QA result active without calling it a verified failure', async t => {
   const cardId = id(10);
   const retest = 'QA7.1 - Proveedor sync v2 - Alejo (0.5 hs)\n\n' +

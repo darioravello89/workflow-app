@@ -18,7 +18,7 @@ const creationTypes = new Set(['createCard', 'copyCard', 'convertToCardFromCheck
 const actionFilter = [...creationTypes, 'updateCard:idList', 'moveCardFromBoard', 'moveCardToBoard',
   'commentCard', 'addAttachmentToCard', 'deleteAttachmentFromCard'].join(',');
 const qaGuide = /^\s*(?:```(?:text)?\s*)?[#*\s]*QA\s+Manual\b/iu;
-const qaHeading = /^\s*(?:```(?:text)?\s*)?[#*\s]*QA(?:\s*[:#-]?\s*\d+\b|\s*[:—–-]\s*(?:resultado|devoluci[oó]n|observaci[oó]n|evidencia|retest)\b|\s+devoluci[oó]n\b)/iu;
+const qaHeading = /^\s*(?:```(?:text)?\s*)?[#*\s]*QA(?:\s*[:#-]?\s*\d+\b|\s*[:—–-]\s*(?:resultado|devoluci[oó]n|observaci[oó]n|evidencia|retest|iteraci[oó]n[ \t]+[1-9]\d*)\b|\s+devoluci[oó]n\b)/iu;
 const attributedQaReport = /^[ \t]*Relevo de informaci[oó]n[ \t]+[-–—][ \t]+[\p{L}][\p{L} .’'-]{0,59}[ \t]+\(\d{1,3}(?:[.,]\d{1,2})?[ \t]+hs?\)[ \t]*\n[ \t]*\n(?=[ \t]*#{1,6}[ \t]+QA[ \t]*\d+\b)/iu;
 const correction = /\b(?:fail(?:ed)?|falla(?:do|da|s)?|fall[oó]|error(?:es)?|inconsistencia(?:s)?|pendiente(?:s)?|reproduc(?:e|ible)|defecto|incidencia|no\s+(?:ok|pasa|funciona|qued[oó]|corrige|concili[aó]|se\s+(?:corrigi[oó]|puede)))(?![\p{L}\p{N}_])/iu;
 const negatedCorrection = /\b(?:sin|ning[uú]n[ao]?|no\s+(?:hay|quedan?|se\s+(?:detectaron|encontraron|observan)))\s+(?:errores?|fall[ao]s?|inconsistencias?|pendientes?|defectos?|incidencias?)(?:\s+(?:ni|o|y)\s+(?:errores?|fall[ao]s?|inconsistencias?|pendientes?|defectos?|incidencias?))*\b/giu;
