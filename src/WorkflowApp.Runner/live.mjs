@@ -18,7 +18,7 @@ import { openLiveRelease } from './live-release.mjs';
 import { releaseAdapters } from './live-release-adapters.mjs';
 import { createLivePortal } from './live-portal.mjs';
 import { createPortalPublisher } from './live-portal-publish.mjs';
-import { createLiveXGestion } from './live-xgestion.mjs';
+import { createLiveXGestion, createXGestionPlanRefresher } from './live-xgestion.mjs';
 import { createBackendPdfRecovery, createLiveBackend, readBackendPlan } from './live-backend.mjs';
 import { createBackendQaSteps } from './live-backend-qa.mjs';
 import { createManagedQaProvider, createQaEvidenceRequest } from './live-qa.mjs';
@@ -144,22 +144,10 @@ async function run() {
     const plan = await readBackendPlan(stateDir, 'qa-evidence-plans', name);
     releases.push(createQaEvidenceRequest({ stateDir, plan, verifyAuthority, provider: createManagedQaProvider() }));
   }
-  if (config.xgestionDeliveries?.length) {
-    if (!isAbsolute(config.xgestionGithub ?? '')) throw new Error('LIVE_XG_SCOPE');
-    for (const name of config.xgestionDeliveries) {
-      if (!/^[a-z0-9_-]+\.json$/.test(name)) throw new Error('LIVE_XG_SCOPE');
-      const store = join(stateDir, 'xgestion-deliveries');
-      const path = await realpath(join(store, name));
-      if (relative(store, path) !== name) throw new Error('LIVE_XG_SCOPE');
-      const plan = await json(path);
-      preparationDeferrals.delete(`${plan.cardId}:${plan.entryActionId}`);
-      if (plan.qaReturnId && plan.noveltyAfter) {
-        const key = returnKey(plan.cardId, plan.entryActionId, plan.qaReturnId);
-        if (plannedNovelties.has(key)) throw new Error('LIVE_XG_SCOPE');
-        plannedNovelties.set(key, { plannedNoveltyTitle: plan.noveltyTitle, plannedNoveltyAfter: plan.noveltyAfter,
-          ...(plan.workerFiles && { plannedFiles: plan.workerFiles }) });
-      }
-      releases.push(createLiveXGestion({ plan, stateDir, route: routes[plan.branch], powershell, verifyAuthority,
+  const refreshXGestionPlans = createXGestionPlanRefresher({ stateDir,
+    prepare(plan) {
+      if (!isAbsolute(config.xgestionGithub ?? '')) throw new Error('LIVE_XG_SCOPE');
+      const release = createLiveXGestion({ plan, stateDir, route: routes[plan.branch], powershell, verifyAuthority,
         async actionsDisabled() {
           const { stdout } = await command(config.xgestionGithub, ['api', 'repos/darioravello89/xgestion2/actions/permissions', '--jq', '.enabled'],
             { windowsHide: true, timeout: 25_000 });
@@ -174,9 +162,22 @@ async function run() {
             (stage === 'qa-move' || (card.requirement === job.card.requirement && card.qaEvidence === job.card.qaEvidence &&
               JSON.stringify(card.qaImageAttachments ?? []) === JSON.stringify(job.card.qaImageAttachments ?? [])));
         },
-      }));
-    }
-  }
+      });
+      return { plan, release };
+    },
+    install(deliveries) {
+      for (const { plan, release } of deliveries) {
+        preparationDeferrals.delete(`${plan.cardId}:${plan.entryActionId}`);
+        if (plan.qaReturnId && plan.noveltyAfter) {
+          const key = returnKey(plan.cardId, plan.entryActionId, plan.qaReturnId);
+          plannedNovelties.set(key, { plannedNoveltyTitle: plan.noveltyTitle, plannedNoveltyAfter: plan.noveltyAfter,
+            ...(plan.workerFiles && { plannedFiles: plan.workerFiles }) });
+        }
+        releases.push(release);
+      }
+    },
+  });
+  await refreshXGestionPlans(config.xgestionDeliveries);
   if (config.portal?.enabled === true) {
     const route = routes.master;
     const { workflowRoot, tools, publish } = config.portal;
@@ -202,12 +203,13 @@ async function run() {
     worker, verifyAuthority });
   const localRepairAdoptions = await loadLocalRepairAdoptions({ stateDir, names: config.localRepairAdoptions });
   if (flags.has('--verify-configuration')) {
-    if (!await verifyAuthority()) throw new Error('LIVE_CONFIG_AUTHORITY_REQUIRED');
+   if (!await verifyAuthority()) throw new Error('LIVE_CONFIG_AUTHORITY_REQUIRED');
     console.log(config.xgestionDeliveries?.length ? 'WORKFLOWAPP_XGESTION_READY'
       : config.portal?.enabled === true ? 'WORKFLOWAPP_PORTAL_READY' : 'WORKFLOWAPP_CONFIGURATION_READY');
     return;
   }
 
+  let xgestionRefreshWarning = false;
   await withLiveExecutor({
     stateDir, routes, adoptions, releases, approvals, backendEvidenceResumes, localRepairAdoptions, queuePolicy, preparationDeferrals,
     inspectAdoption: inspectLiveAdoption,
@@ -217,6 +219,18 @@ async function run() {
     async action({ tick }) {
       do {
         await approvals?.refreshDecisionPlans();
+        if (isAbsolute(config.xgestionGithub ?? '')) {
+          try {
+            const current = await json(configPath);
+            if (current.schemaVersion !== 1 || current.localPreparation !== true || current.publicationAuthorized !== false ||
+                current.xgestionGithub !== config.xgestionGithub) throw new Error('LIVE_CONFIG_AUTHORITY_REQUIRED');
+            await refreshXGestionPlans(current.xgestionDeliveries);
+            xgestionRefreshWarning = false;
+          } catch {
+            if (!xgestionRefreshWarning) console.error('LIVE_XG_PLAN_REFRESH_FAILED');
+            xgestionRefreshWarning = true;
+          }
+        }
         await tick();
         if (flags.has('--once')) break;
         await setTimeout(30_000, undefined, { signal: stopping.signal }).catch(error => {

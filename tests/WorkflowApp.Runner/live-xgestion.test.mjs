@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
-import { createLiveXGestion } from '../../src/WorkflowApp.Runner/live-xgestion.mjs';
+import { createLiveXGestion, createXGestionPlanRefresher } from '../../src/WorkflowApp.Runner/live-xgestion.mjs';
 import { applyVerifiedIntegration, loadVerifiedIntegration, verifiedSyncControls } from '../../src/WorkflowApp.Runner/live-xgestion-integrate.mjs';
 
 const cmd = promisify(execFile);
@@ -14,6 +14,35 @@ const id = value => value.repeat(24);
 const novelty = 'src/META-INF/xsoft/novedades.json';
 const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const repo = 'darioravello89/xgestion2';
+
+test('loads a newly registered XGestion delivery without replacing the active delivery', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'xgestion-app-plan-refresh-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, 'xgestion-deliveries');
+  await mkdir(directory);
+  const load = (name, cardId, entryActionId) => writeFile(join(directory, name), JSON.stringify({ cardId, entryActionId }));
+  const active = [];
+  const refresh = createXGestionPlanRefresher({ stateDir: root, prepare: plan => ({ plan, receipt: {} }),
+    install: additions => active.push(...additions) });
+
+  await load('first.json', id('a'), id('b'));
+  await refresh(['first.json']);
+  const running = active[0];
+  running.receipt.build = 'running';
+
+  await load('second.json', id('c'), id('d'));
+  await load('duplicate.json', id('a'), id('b'));
+  await assert.rejects(refresh(['first.json', 'second.json', 'duplicate.json']), /LIVE_XG_SCOPE/);
+  await assert.rejects(refresh(['second.json']), /LIVE_XG_SCOPE/);
+  assert.deepEqual(active, [running]);
+
+  await refresh(['first.json', 'second.json']);
+  await refresh(['first.json', 'second.json']);
+  assert.equal(active.length, 2);
+  assert.equal(active[0], running);
+  assert.equal(active[0].receipt.build, 'running');
+  assert.equal(active[1].plan.cardId, id('c'));
+});
 
 async function setup(t, { first = true, drift = false, dependency = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), 'xgestion-app-delivery-'));

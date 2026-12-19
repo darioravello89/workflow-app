@@ -62,6 +62,32 @@ async function readJson(file) {
   } catch (error) { if (error.code === 'ENOENT') return null; throw error; }
 }
 
+export function createXGestionPlanRefresher({ stateDir, prepare, install }) {
+  const directory = join(stateDir, 'xgestion-deliveries');
+  const registered = new Map();
+  return async function refresh(names = []) {
+    if (!Array.isArray(names) || names.some(name => typeof name !== 'string' || !/^[a-z0-9_-]+\.json$/.test(name)) ||
+        new Set(names).size !== names.length || [...registered.keys()].some(name => !names.includes(name)))
+      fail('LIVE_XG_SCOPE');
+
+    const additions = [];
+    const admissions = new Set(registered.values());
+    for (const name of names) {
+      if (registered.has(name)) continue;
+      const path = await realpath(join(directory, name));
+      if (relative(directory, path) !== name) fail('LIVE_XG_SCOPE');
+      const plan = await readJson(path);
+      if (!id.test(plan?.cardId ?? '') || !id.test(plan?.entryActionId ?? '')) fail('LIVE_XG_SCOPE');
+      const admission = `${plan.cardId}:${plan.entryActionId}`;
+      if (admissions.has(admission)) fail('LIVE_XG_SCOPE');
+      admissions.add(admission);
+      additions.push({ name, admission, delivery: prepare(plan) });
+    }
+    if (additions.length) install(additions.map(entry => entry.delivery));
+    for (const { name, admission } of additions) registered.set(name, admission);
+  };
+}
+
 async function seal(file, body) {
   const scratch = join(dirname(file), '.write-' + randomUUID());
   const handle = await open(scratch, 'wx', 0o600);
