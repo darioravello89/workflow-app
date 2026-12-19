@@ -384,12 +384,15 @@ async function integratePredecessor({ checkout, plan, predecessor, localCommit, 
 export function createLiveXGestion({ plan, stateDir, route, powershell, verifyAuthority, isCurrent, lookup,
   actionsDisabled, run = git, adapters = releaseAdapters, openDelivery = openLiveRelease }) {
   const checkout = route?.checkout;
+  const approvedFeature = plan.qaReturnId === null && /^[a-f0-9-]{36}$/.test(plan.approval?.id ?? '') &&
+    Number.isSafeInteger(plan.approval.revision) && plan.approval.revision > 0 && /^[a-f0-9]{64}$/.test(plan.approval.hash ?? '');
+  const titleTypes = approvedFeature ? ['fix', 'feat'] : ['fix'];
   if (![plan.cardId, plan.entryActionId, plan.qa.qaListId].every(value => id.test(value ?? '')) ||
       !(plan.qaReturnId === null || id.test(plan.qaReturnId)) || !sha.test(plan.baseCommit) ||
       !branchPattern.test(plan.branch) || route?.branch !== plan.branch || route.repository !== product ||
       route.remote !== 'origin' || !isAbsolute(checkout ?? '') || !Number.isSafeInteger(plan.ticket) ||
-      !field(plan.title, 110) || !(plan.title.startsWith('[fix] - ') ||
-        plan.title.startsWith(`[fix] [${plan.ticket}] - `)) || !field(plan.body, 400) ||
+      !field(plan.title, 110) || !titleTypes.some(type => plan.title.startsWith(`[${type}] - `) ||
+        plan.title.startsWith(`[${type}] [${plan.ticket}] - `)) || !field(plan.body, 400) ||
       !field(plan.noveltyTitle, 180) || plan.publishBase && !sha.test(plan.publishBase) ||
       plan.localRepairCommit && (!sha.test(plan.localRepairCommit) || !plan.qaReturnId || plan.candidateReview ||
         plan.dependsOn || plan.publishBase) ||

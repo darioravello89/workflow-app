@@ -124,6 +124,25 @@ test('seals worker files, reconciles a newer LTS commit and resumes after a lost
   assert.deepEqual(calls, ['push', 'first-plan', 'first-plan']);
 });
 
+test('publishes an initial feature with its exact visual approval and a feature commit', async t => {
+  const { options, job, calls, git } = await setup(t);
+  options.plan.title = '[feat] [25850] - Agrega exclusiones por medio';
+  assert.throws(() => createLiveXGestion(options), /LIVE_XG_SCOPE/);
+  const approval = { id: '428d6060-cc12-4226-b1a3-945a0d10c861', revision: 1, hash: 'a'.repeat(64) };
+  options.plan.approval = approval;
+  assert.throws(() => createLiveXGestion({ ...options, plan: { ...options.plan, qaReturnId: id('c') } }), /LIVE_XG_SCOPE/);
+
+  const delivery = createLiveXGestion(options);
+  const altered = { ...job, receipt: { ...job.receipt, approval: { ...approval, revision: 2, decision: 'approve' } } };
+  assert.equal((await delivery.step(altered)).phase, 'delivery-blocked');
+  assert.deepEqual(calls, []);
+
+  const approved = { ...job, receipt: { ...job.receipt, approval: { ...approval, decision: 'approve' } } };
+  assert.equal((await delivery.step(approved)).phase, 'delivered');
+  assert.equal(await git('log', '-1', '--format=%s'), options.plan.title);
+  assert.deepEqual(calls, ['push', 'first-plan']);
+});
+
 test('registers an independent v189 correction without publishing before verified LTS', async t => {
   const { options, job, calls, git } = await setup(t, { first: false, dependency: true });
   const result = await createLiveXGestion(options).step(job);
