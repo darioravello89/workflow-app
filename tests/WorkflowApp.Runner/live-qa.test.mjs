@@ -100,6 +100,30 @@ test('blocks an LTS client improvement when a generic LTS feature or unknown lab
   }
 });
 
+test('preserves the place of an existing unversioned Portal improvement without blocking a desktop client delivery', async () => {
+  const { plan } = fixture();
+  const items = [
+    { id: id('1'), name: '25726 - App Android - 1 Xsoft sistemas QA', pos: 100,
+      labels: [{ name: 'NEW FEATURE' }, { name: 'APP' }] },
+    { id: id('2'), name: '25340 - Impresión por Bluetooth - 3286 El Baratito', pos: 200,
+      labels: [{ name: 'NEW FEATURE' }, { name: 'XPORTAL' }, { name: 'XGESTION WEB' }] },
+    { id: id('3'), name: 'Integración con Pedidos Ya', pos: 300,
+      labels: [{ name: 'NEW FEATURE' }, { name: 'XPORTAL' }] },
+    { id: id('4'), name: '22729 - Prueba de controlador - 277 Pañalera', pos: 400,
+      labels: [{ name: 'NEW FEATURE' }, { name: 'v190' }] },
+  ];
+  const provider = createManagedQaProvider({ getTrelloAuthorization: async () => 'test', async fetchImpl(input) {
+    return Response.json(new URL(input).pathname.endsWith('/cards') ? items.map(item =>
+      ({ ...item, idBoard: plan.boardId, idList: plan.qaListId, closed: false })) :
+      { id: plan.qaListId, idBoard: plan.boardId, name: plan.qaListName, closed: false });
+  } });
+  const incoming = { ...plan, branch: 'release/189', priorityKind: 'client' };
+  const lane = await provider.inspectLane(incoming);
+  assert.deepEqual(lane.cards.map(card => card.priorityKind), ['internal', 'client', null, 'client']);
+  assert.deepEqual(lanePlacement(lane, incoming), { state: 'absent', position: 350,
+    listId: plan.qaListId, index: 3, moved: false });
+});
+
 test('keeps a previously verified QA priority when the card only has an analysis label', async () => {
   const { plan } = fixture();
   const other = id('1');

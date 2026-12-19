@@ -138,6 +138,7 @@ function precedes(candidate, plan) {
   const theirs = priority.get(candidate.priorityKind);
   const oursBranch = branchRank(plan.branch);
   const theirsBranch = branchRank(candidate.branch);
+  if (candidate.unversionedExternal && ours !== 0 && (theirs === undefined || theirs === ours)) return true;
   if (theirs === undefined) {
     // A generic improvement can follow ours only when both client and internal do.
     if (candidate.feature === true && (ours === 0 || ours === 1 &&
@@ -346,11 +347,12 @@ async function readQaEnvironment(path) {
   return { base: values.XSOFT_QA_API_BASE_URL, token: values.TICKETS_QA_MCP_SERVICE_TOKEN };
 }
 
+const releaseLabel = name => /^(?:v|release\/|2\.02\.)?(\d{3,4})(-lts)?$/i.exec(normalize(name));
+
 function labelBranch(labels) {
-  const names = labels.map(label => normalize(label.name).toLowerCase());
-  const versions = names.flatMap(name => {
-    const match = /^(?:v|release\/|2\.02\.)?(\d{3,4})(-lts)?$/.exec(name);
-    return match ? [`release/${match[1]}${match[2] ?? ''}`] : [];
+  const versions = labels.flatMap(label => {
+    const match = releaseLabel(label.name);
+    return match ? [`release/${match[1]}${match[2]?.toLowerCase() ?? ''}`] : [];
   });
   return new Set(versions).size === 1 ? versions[0] : null;
 }
@@ -494,9 +496,10 @@ export function createManagedQaProvider({
     inspectQa(plan) { return qa('GET', `/context?cardId=${checkedId(plan.cardId)}`); },
     async inspectLane(plan) {
       const laneId = checkedId(plan.qaListId);
+      const desktop = !['backend', 'portal'].includes(plan.product);
       const [lane, cards] = await Promise.all([
         trello(`lists/${laneId}`, { fields: 'id,idBoard,name,closed' }),
-        trello(`lists/${laneId}/cards`, { filter: 'open', fields: `id,idBoard,idList,pos,labels,closed${plan.product === 'portal' ? ',name' : ''}` }),
+        trello(`lists/${laneId}/cards`, { filter: 'open', fields: `id,idBoard,idList,pos,labels,closed${plan.product === 'backend' ? '' : ',name'}` }),
       ]);
       if (!Array.isArray(cards) || !cards.every(card => card.idBoard === plan.boardId &&
         card.idList === laneId && card.closed === false && Array.isArray(card.labels)))
@@ -506,10 +509,10 @@ export function createManagedQaProvider({
       const prior = missing.length && previousQueuePriorities
         ? await previousQueuePriorities(missing.map(card => card.id)) : new Map();
       const rows = await Promise.all(cards.map(async card => {
-        const labels = plan.product === 'portal' ? portalQaPriority(card.labels, card.name) :
-          { branch: labelBranch(card.labels), priorityKind: labelPriority(card.labels) };
+        const labels = portalQaPriority(card.labels, card.name);
         const { branch } = labels;
-        let { priorityKind } = labels;
+        let priorityKind = plan.product === 'portal' ? labels.priorityKind : labelPriority(card.labels);
+        let conflictingPriority = false;
         const proof = Object.hasOwn(priorities, card.id) ? priorities[card.id] : null;
         const previous = !priorityKind ? prior.get(card.id) ?? [] : [];
         if (proof || previous.length) {
@@ -523,9 +526,16 @@ export function createManagedQaProvider({
           const verified = new Set(previous.filter(matchesGuide).map(candidate => candidate.priorityKind));
           if (proof) priorityKind = proof.priorityKind;
           else if (verified.size === 1) [priorityKind] = verified;
+          else conflictingPriority = verified.size > 1;
         }
-        const feature = !priorityKind && card.labels.some(label => /^(?:new feature|mejora)$/i.test(normalize(label.name)));
-        return { id: card.id, pos: card.pos, branch, priorityKind, ...(feature && { feature }) };
+        if (desktop && !conflictingPriority) priorityKind ??= labels.priorityKind;
+        const feature = card.labels.some(label => /^(?:new feature|mejora)$/i.test(normalize(label.name)));
+        // Keep the existing place of an external product with no XGestión release to compare.
+        const unversionedExternal = desktop && feature && !conflictingPriority &&
+          !card.labels.some(label => releaseLabel(label.name)) &&
+          card.labels.some(label => /^(?:xportal|xgestion web|xgestion-pos|app)$/i.test(normalize(label.name)));
+        return { id: card.id, pos: card.pos, branch, priorityKind, ...(!priorityKind && feature && { feature }),
+          ...(unversionedExternal && { unversionedExternal }) };
       }));
       return { id: lane.id, boardId: lane.idBoard, name: lane.name, closed: lane.closed, cards: rows };
     },
