@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, open, readFile, realpath, rename, stat } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, readdir, realpath, rename, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { isQaPdf, maxQaGifFrames, maxQaImageBytes, qaImageExtension, readQaImage, readQaPdf,
@@ -30,6 +30,48 @@ function within(parent, candidate) {
 
 function workerError(code, message) {
   return Object.assign(new Error(message), { code });
+}
+
+const codexBuildDirectory = /^[a-f0-9]{16}$/i;
+const absentPath = error => error.code === 'ENOENT' || error.code === 'ENOTDIR';
+
+export async function resolveCodexExecutable(configured,
+  desktopBin = process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin')) {
+  if (!isAbsolute(configured ?? '')) return null;
+  try {
+    const executable = await realpath(configured);
+    return (await stat(executable)).isFile() ? executable : null;
+  } catch (error) {
+    if (!absentPath(error)) throw error;
+  }
+
+  if (!isAbsolute(desktopBin ?? '')) return null;
+  const root = resolve(desktopBin);
+  const [build, name, ...rest] = relative(root, configured).split(sep);
+  if (!codexBuildDirectory.test(build) || !name || !equalPath(name, 'codex.exe') || rest.length) return null;
+
+  // Desktop replaces its versioned directory during updates. Never search PATH or follow redirects here.
+  try {
+    if (!equalPath(await realpath(root), root)) return null;
+    const builds = await readdir(root, { withFileTypes: true });
+    const candidates = await Promise.all(builds.filter(item => item.isDirectory() && codexBuildDirectory.test(item.name))
+      .map(async item => {
+        const path = join(root, item.name, 'codex.exe');
+        try {
+          const info = await lstat(path);
+          return info.isFile() && equalPath(await realpath(path), path) ? { path, installedAt: info.birthtimeMs } : null;
+        } catch (error) {
+          if (!absentPath(error)) throw error;
+          return null;
+        }
+      }));
+    const available = candidates.filter(Boolean);
+    available.sort((left, right) => right.installedAt - left.installedAt || left.path.localeCompare(right.path));
+    return available[0]?.path ?? null;
+  } catch (error) {
+    if (absentPath(error)) return null;
+    throw error;
+  }
 }
 
 function allowedEnvironment() {
@@ -655,7 +697,8 @@ function executeTurn(execute, executable, argv, options, prompt, timeoutMs, onSp
     let failed = false;
     let timedOut = false;
     let termination = Promise.resolve();
-    const pidWrite = Promise.resolve().then(() => onSpawn(child.pid)).catch(error => error);
+    const pidWrite = Number.isSafeInteger(child.pid)
+      ? Promise.resolve().then(() => onSpawn(child.pid)).catch(error => error) : Promise.resolve();
     let sessionWrite = Promise.resolve();
     const timer = setTimeout(() => {
       timedOut = true;
@@ -687,7 +730,11 @@ function executeTurn(execute, executable, argv, options, prompt, timeoutMs, onSp
     });
     child.stderr.on('data', chunk => { stderr = (stderr + chunk).slice(-65_536); });
     child.stdin.on('error', () => {});
-    child.once('error', error => { clearTimeout(timer); reject(error); });
+    child.once('error', error => {
+      clearTimeout(timer);
+      reject(child.pid === undefined && absentPath(error)
+        ? workerError('WORKER_CODEX_NOT_STARTED', 'No arrancó el proceso de Codex.') : error);
+    });
     child.once('close', async code => {
       clearTimeout(timer);
       await termination;
@@ -703,7 +750,8 @@ function executeTurn(execute, executable, argv, options, prompt, timeoutMs, onSp
 export function createHeadlessWorker({ codex, runsDir, git = localGit, execute = spawn,
   listMcp = readMcpConfiguration, loadQaPdf = readQaPdf, loadQaImage = readQaImage,
   loadGifFrames = renderQaGifFrames, timeoutMs = 90 * 60_000 }) {
-  const executable = typeof codex === 'string' ? codex : codex?.path;
+  const resolveExecutable = () => typeof codex === 'string' ? resolveCodexExecutable(codex) :
+    resolveCodexExecutable(codex?.path, codex?.desktopBin);
   if (!isAbsolute(runsDir ?? '')) throw new Error('La carpeta de recibos debe configurarse por ruta absoluta.');
   const root = resolve(runsDir);
   const jobPath = jobId => {
@@ -1012,6 +1060,11 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
       }
       if (result !== missing) return unknown;
       const process = await readJson(join(directory, 'process.json'));
+      if (!process && (await readJson(join(directory, 'not-started.json')))?.pin === pin &&
+          !await readJson(join(directory, 'session.json'))) {
+        await verifyExecutionBaseline(prepared);
+        return { state: 'absent' };
+      }
       if (process?.pin === pin && processStatus(process.pid) === 'running') return { state: 'running' };
     } catch { /* Missing or inconsistent evidence cannot authorize a rerun. */ }
     return unknown;
@@ -1031,9 +1084,8 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
     const fresh = freshContinuation ?? await prepare({ card, route, jobId, approvedDefinition });
     if (fresh.pin !== prepared.pin) return blocked('Cambió la base o el alcance desde la preparación.',
       'Volvé a verificar la rama y la devolución vigente.');
-    try {
-      if (!isAbsolute(executable ?? '') || !(await stat(executable)).isFile()) throw new Error();
-    } catch {
+    const executable = await resolveExecutable().catch(() => null);
+    if (!executable) {
       return blocked('El ejecutable de Codex no está disponible en la ruta configurada.',
         'Verificá la instalación de Codex CLI.', true);
     }
@@ -1136,7 +1188,11 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
       await writeJson(join(directory, 'exit.json'), { ...exit, resultSha256: sha256(JSON.stringify(result)) });
       await writeJson(join(directory, 'receipt.json'), result);
       return result;
-    } catch {
+    } catch (error) {
+      if (error.code === 'WORKER_CODEX_NOT_STARTED') {
+        await writeJson(join(directory, 'not-started.json'), { pin: prepared.pin }, true);
+        return blocked('No se pudo iniciar Codex CLI.', 'Workflow App volverá a resolver el ejecutable para reintentar.', true);
+      }
       return blocked('El intento local no tiene un resultado verificable.',
         'Revisá los recibos privados y el checkout antes de liberar la reserva.');
     }

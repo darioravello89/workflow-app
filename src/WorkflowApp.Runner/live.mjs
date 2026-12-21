@@ -11,7 +11,7 @@ import { createLiveApprovals } from './live-approvals.mjs';
 import { loadLiveDecisionPlans } from './live-decision-plans.mjs';
 import { withLiveExecutor } from './live-executor.mjs';
 import { createTrelloReader } from './live-trello.mjs';
-import { createHeadlessWorker } from './live-worker.mjs';
+import { createHeadlessWorker, resolveCodexExecutable } from './live-worker.mjs';
 import { loadBackendEvidenceResumes } from './live-backend-evidence.mjs';
 import { loadLocalRepairAdoptions } from './live-local-repair.mjs';
 import { openLiveRelease } from './live-release.mjs';
@@ -198,12 +198,13 @@ async function run() {
       },
     }));
   }
-  const worker = createHeadlessWorker({ codex: await realpath(config.codex), runsDir: join(stateDir, 'runs') });
+  const worker = createHeadlessWorker({ codex: config.codex, runsDir: join(stateDir, 'runs') });
   const backendEvidenceResumes = await loadBackendEvidenceResumes({ stateDir, names: config.backendEvidenceRequests,
     worker, verifyAuthority });
   const localRepairAdoptions = await loadLocalRepairAdoptions({ stateDir, names: config.localRepairAdoptions });
   if (flags.has('--verify-configuration')) {
-   if (!await verifyAuthority()) throw new Error('LIVE_CONFIG_AUTHORITY_REQUIRED');
+    if (!await resolveCodexExecutable(config.codex)) throw new Error('LIVE_CODEX_PATH_REQUIRED');
+    if (!await verifyAuthority()) throw new Error('LIVE_CONFIG_AUTHORITY_REQUIRED');
     console.log(config.xgestionDeliveries?.length ? 'WORKFLOWAPP_XGESTION_READY'
       : config.portal?.enabled === true ? 'WORKFLOWAPP_PORTAL_READY' : 'WORKFLOWAPP_CONFIGURATION_READY');
     return;

@@ -83,4 +83,17 @@ test('reconciles only the matching ended worker, exact QA return, passing tests 
   const receipt = await adoption.verify(job);
   assert.deepEqual(receipt.localRepair, { commit, tree, planSha256: hash(JSON.stringify(plan)) });
   assert.deepEqual(receipt.files, plan.files);
+
+  // A visual approval can arrive after the worker has durably saved a partial correction.
+  const partial = { ...pin, sessionId, partial: true, files: plan.files, tests: ['Prueba del trabajador'] };
+  const workerReceipt = { phase: 'blocked', reason: 'Falta aprobar el boceto.', next: 'Revisar el boceto.', receipt: partial };
+  const partialJob = { ...job, phase: 'blocked', receipt: partial };
+  await writeFile(join(runPath, 'receipt.json'), JSON.stringify(workerReceipt));
+  await writeFile(join(runPath, 'exit.json'), JSON.stringify({ ...pin, sessionId, code: 0, completed: true,
+    resultSha256: hash(JSON.stringify(workerReceipt)) }));
+  assert.ok(adoption.matches(partialJob));
+  assert.deepEqual((await adoption.verify(partialJob)).localRepair, receipt.localRepair);
+  await assert.rejects(adoption.verify({ ...partialJob, receipt: { ...partial, tests: [] } }), /LIVE_LOCAL_REPAIR_UNVERIFIED/);
+  await writeFile(join(runPath, 'receipt.json'), JSON.stringify({ ...workerReceipt, reason: 'Otro motivo' }));
+  await assert.rejects(adoption.verify(partialJob), /LIVE_LOCAL_REPAIR_UNVERIFIED/);
 });

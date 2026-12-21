@@ -79,9 +79,16 @@ async function verifyWorker({ stateDir, job, plan, ended }) {
   ]);
   requireProof(workerId(job.id, job.attempts) === plan.workerId &&
     [intent, processRecord, exit, session].every(record => record.pin === plan.preparedPin) &&
-    exit.code === 0 && exit.completed === false &&
+    exit.code === 0 &&
     [exit, session].every(record => record.sessionId === plan.sessionId) &&
     ended(processRecord.pid) && digest(result) === plan.workerResultSha256 && decode(result).outcome === 'blocked');
+  if (job.receipt?.partial === true) {
+    const sealed = await json(join(path, 'receipt.json'));
+    requireProof(exit.completed === true && hash.test(exit.resultSha256 ?? '') &&
+      digest(JSON.stringify(sealed)) === exit.resultSha256 && sealed.phase === 'blocked' &&
+      sealed.receipt?.pin === plan.preparedPin && sealed.receipt?.sessionId === plan.sessionId &&
+      JSON.stringify(sealed.receipt) === JSON.stringify(job.receipt));
+  } else requireProof(exit.completed === false);
 }
 
 async function verifyGit({ job, plan, run }) {
@@ -113,13 +120,13 @@ async function verifyGit({ job, plan, run }) {
 
 export function createLocalRepairAdoption({ stateDir, plan, run = readGit, ended = processEnded }) {
   checkPlan(plan);
-  const matches = job => job.phase === 'uncertain' && job.inLane && job.card.cardId === plan.cardId &&
-    job.card.entryActionId === plan.entryActionId;
+  const matches = job => (job.phase === 'uncertain' || job.phase === 'blocked' && job.receipt?.partial === true) &&
+    job.inLane && job.card.cardId === plan.cardId && job.card.entryActionId === plan.entryActionId;
   return {
     matches,
     async verify(job) {
       const { prepared, card } = job;
-      requireProof(matches(job) && !job.receipt && card.source === 'xgestion' &&
+      requireProof(matches(job) && (!job.receipt || job.receipt.partial === true) && card.source === 'xgestion' &&
         card.kind === 'qa-correction' && card.branch === plan.branch && card.pendingQaCommentId === plan.qaReturnId &&
         prepared?.pin === plan.preparedPin && prepared.jobId === plan.workerId && prepared.readOnly === false &&
         prepared.cardId === plan.cardId && prepared.entryActionId === plan.entryActionId &&

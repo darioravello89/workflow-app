@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { unlinkSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -116,7 +117,7 @@ test('archiva sólo la preparación sellada cuando el mismo ingreso se entregó 
 
 async function fixture(t, behavior = 'success', { loadQaPdf, loadQaImage, loadGifFrames,
   repository = 'xsoft/xgestion2', outputNext = 'Verificar el resultado.', changedFile = 'fix.txt',
-  outputTests = [], requiresVisualApproval = false } = {}) {
+  outputTests = [], requiresVisualApproval = false, codex = { path: process.execPath }, executeOverride } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'workflow-headless-test-'));
   const checkout = await mkdtemp(join(tmpdir(), 'workflow-headless-source-'));
   t.after(() => Promise.all([rm(directory, { recursive: true, force: true }), rm(checkout, { recursive: true, force: true })]));
@@ -206,10 +207,65 @@ async function fixture(t, behavior = 'success', { loadQaPdf, loadQaImage, loadGi
   const listMcp = async (_command, _checkout, overrides) => servers.map(server => ({
     ...server, enabled: !overrides.some(value => value.startsWith('mcp_servers.' + server.name + '=')),
   }));
-  const worker = createHeadlessWorker({ codex: { path: process.execPath }, runsDir: directory, git, execute, listMcp,
+  const worker = createHeadlessWorker({ codex, runsDir: directory, git, execute: executeOverride ?? execute, listMcp,
     loadQaPdf, loadQaImage, loadGifFrames });
   return { worker, state, route, commands, gitCommands, directory, jobId: 'qa/25782@entrada/1' };
 }
+
+test('un reintento de QA toma el CLI de escritorio nuevo si la actualización retiró el anterior', async t => {
+  const local = await realpath(await mkdtemp(join(tmpdir(), 'workflow-codex-update-')));
+  t.after(() => rm(local, { recursive: true, force: true }));
+  const desktopBin = join(local, 'OpenAI', 'Codex', 'bin');
+  const configured = join(desktopBin, 'a'.repeat(16), 'codex.exe');
+  await mkdir(join(desktopBin, 'a'.repeat(16)), { recursive: true });
+  await writeFile(configured, 'CLI anterior');
+  const { worker, route, jobId, commands } = await fixture(t, 'success', { codex: { path: configured, desktopBin } });
+  const args = { card, route, jobId, prepared: await worker.prepare({ card, route, jobId }) };
+  await unlink(configured);
+  assert.equal((await worker.run(args)).retryable, true);
+  assert.equal((await worker.inspect(args)).state, 'absent');
+
+  const updated = join(desktopBin, 'b'.repeat(16), 'codex.exe');
+  await mkdir(join(desktopBin, 'b'.repeat(16)));
+  await writeFile(updated, 'CLI actualizado');
+  assert.equal((await worker.run(args)).phase, 'prepared');
+  assert.equal(commands.length, 1);
+  assert.equal(commands[0].command, updated);
+});
+
+test('un CLI retirado justo al lanzar deja un intento acreditado como no iniciado', async t => {
+  const local = await realpath(await mkdtemp(join(tmpdir(), 'workflow-codex-launch-')));
+  t.after(() => rm(local, { recursive: true, force: true }));
+  const path = join(local, 'codex.exe');
+  await writeFile(path, 'CLI anterior');
+  const { worker, route, jobId } = await fixture(t, 'success', { codex: { path },
+    executeOverride(command, args, options) {
+      unlinkSync(command);
+      return spawn(command, args, options);
+    },
+  });
+  const args = { card, route, jobId, prepared: await worker.prepare({ card, route, jobId }) };
+  assert.equal((await worker.run(args)).retryable, true);
+  assert.equal((await worker.inspect(args)).state, 'absent');
+});
+
+test('la recuperación se limita al CLI de escritorio y descarta directorios redirigidos', async t => {
+  const local = await realpath(await mkdtemp(join(tmpdir(), 'workflow-codex-scope-')));
+  t.after(() => rm(local, { recursive: true, force: true }));
+  const desktopBin = join(local, 'OpenAI', 'Codex', 'bin');
+  const external = join(local, 'other');
+  const configured = join(desktopBin, 'a'.repeat(16), 'codex.exe');
+  await mkdir(desktopBin, { recursive: true });
+  await mkdir(external);
+  await writeFile(join(external, 'codex.exe'), 'CLI de otro directorio');
+  await symlink(external, join(desktopBin, 'b'.repeat(16)), 'junction');
+  assert.equal(await workers.resolveCodexExecutable(configured, desktopBin), null);
+  const current = join(desktopBin, 'c'.repeat(16), 'codex.exe');
+  await mkdir(join(desktopBin, 'c'.repeat(16)));
+  await writeFile(current, 'CLI de escritorio');
+  assert.equal(await workers.resolveCodexExecutable(join(local, 'tools', 'codex.exe'), desktopBin), null);
+  assert.equal(await workers.resolveCodexExecutable(configured, desktopBin), current);
+});
 
 test('dispatch preparation advances a clean XGestión checkout before pinning the worker', async t => {
   const { worker, route, state, jobId, gitCommands } = await fixture(t, 'success', { repository: 'darioravello89/xgestion2' });

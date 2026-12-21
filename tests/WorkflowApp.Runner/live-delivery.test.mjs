@@ -94,13 +94,19 @@ test('admits a first iteration without substituting an intake id for missing QA 
 });
 
 test('a QA retest can reuse a sealed JAR without another checkout or publishing step', async t => {
+  for (const attempt of ['', 'validation-retry', 'worktree-retry']) {
+    await t.test(attempt || 'first attempt', checkPublishedJar(attempt));
+  }
+});
+
+const checkPublishedJar = attempt => async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-retest-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
   const prior = { ...scope, branch: 'release/189' };
   const bytes = Buffer.from('verified JAR');
   const sha256 = createHash('sha256').update(bytes).digest('hex');
   const source = { cardId: prior.cardId, entryActionId: prior.entryActionId, branch: prior.branch, commit: prior.commit, sha256 };
-  const dir = join(stateDir, 'builds', prior.cardId, prior.entryActionId);
+  const dir = join(stateDir, 'builds', prior.cardId, prior.entryActionId, attempt);
   const path = join(dir, '2.02.189.jar');
   await mkdir(dir, { recursive: true });
   await writeFile(path, bytes);
@@ -129,4 +135,4 @@ test('a QA retest can reuse a sealed JAR without another checkout or publishing 
       commit: next.commit } };
   } } });
   await assert.rejects(run(), /LIVE_PUBLISHED_JAR_UNVERIFIED/);
-});
+};

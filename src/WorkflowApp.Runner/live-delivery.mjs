@@ -172,9 +172,11 @@ export async function withPublishedJar({ stateDir, source }, action) {
 
     const jar = evidence.get('jar-seal');
     const name = `2.02.${source.branch.slice('release/'.length)}.jar`;
-    const path = join(root, 'builds', source.cardId, source.entryActionId, name);
-    if (!isAbsolute(jar.path ?? '') || relative(path, jar.path) !== '' ||
-        relative(path, await realpath(path)) !== '') reject();
+    const base = join(root, 'builds', source.cardId, source.entryActionId);
+    const target = isAbsolute(jar.path ?? '') && relative(base, jar.path);
+    if (![name, join('validation-retry', name), join('worktree-retry', name)].includes(target)) reject();
+    const path = join(base, target);
+    if (relative(path, await realpath(path)) !== '') reject();
     const before = await lstat(path);
     if (!before.isFile() || before.nlink !== 1 || before.size !== jar.sizeBytes) reject();
     const digest = createHash('sha256');

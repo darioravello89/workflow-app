@@ -178,7 +178,7 @@ async function executeScript(executable, args, cwd, log, env) {
 }
 
 export async function runXGestionBuild(config, directory, execute = executeScript) {
-  const { scope, powershell, workflowScript, developmentRoot, validationRoot } = config;
+  const { scope, powershell, workflowScript, developmentRoot, validationRoot, buildRoot: requestedRoot } = config;
   if (JSON.stringify(await readJson(config.claim)) !== JSON.stringify(scope))
     throw new Error('XGESTION_BUILD_COMMIT_OWNED');
   try {
@@ -198,11 +198,12 @@ export async function runXGestionBuild(config, directory, execute = executeScrip
     const run = (file, args, cwd) => execute(powershell, [...prefix, file, ...args], cwd, log, env);
     const prepareInput = join(directory, 'prepare.json');
     await writeExclusive(prepareInput, { repoId: 'xgestion', developmentRoot, owner: scope.owner,
-      branch: scope.branch, commit: scope.commit });
+      branch: scope.branch, commit: scope.commit, ...(requestedRoot && { buildRoot: requestedRoot }) });
     await update('freeze');
     const invoke = (operation, input) => run(workflowScript, ['build-worktree', operation, '--input', input], developmentRoot);
     const prepared = JSON.parse(await invoke('prepare', prepareInput));
     const { buildRoot, receipt, authority } = verifyReservation(prepared, scope, developmentRoot);
+    if (requestedRoot && !samePath(buildRoot, requestedRoot)) throw new Error('XGESTION_BUILD_RESERVATION_CHANGED');
     if (samePath(buildRoot, directory) || isWithin(buildRoot, directory))
       throw new Error('XGESTION_BUILD_STATE_INSIDE_CHECKOUT');
     const verifyInput = join(directory, 'verify.json');
@@ -292,9 +293,12 @@ function buildProcessEnded(pid) {
   catch (error) { return error.code === 'ESRCH'; }
 }
 
-export function createXGestionBuild({ stateDir, route, powershell, workflowScript, validationRoot, javaHome,
+export function createXGestionBuild({ stateDir, route, powershell, workflowScript, validationRoot, javaHome, retryBuildRoot,
   launch = launchBuild, processEnded = buildProcessEnded }) {
   const state = absolute(stateDir);
+  const alternate = retryBuildRoot === undefined ? null : absolute(retryBuildRoot);
+  if (alternate && (samePath(alternate, state) || isWithin(state, alternate) || isWithin(alternate, state)))
+    throw new Error('XGESTION_BUILD_ISOLATION_INVALID');
   const paths = { powershell: absolute(powershell), workflowScript: absolute(workflowScript),
     validationRoot: absolute(validationRoot), ...(javaHome && { javaHome: absolute(javaHome) }) };
   const location = scope => join(state, scope.cardId, scope.entryActionId);
@@ -302,21 +306,41 @@ export function createXGestionBuild({ stateDir, route, powershell, workflowScrip
   const claimPath = scope => join(claims, `${createHash('sha256').update(JSON.stringify([scope.branch, scope.commit])).digest('hex')}.json`);
   const matches = (proof, scope) => Boolean(proof && Object.entries(scope).every(([key, value]) => proof[key] === value));
   const retryPath = directory => join(directory, 'validation-retry');
+  const worktreeRetryPath = directory => join(directory, 'worktree-retry');
+  const alternateIntent = intent => ({ ...intent, buildRoot: alternate });
   async function activeAttempt(directory, intent) {
-    const retry = retryPath(directory);
-    const saved = await readJson(join(retry, 'intent.json'));
-    if (!saved) return directory;
-    if (JSON.stringify(saved) !== JSON.stringify(intent) || !samePath(await realpath(retry), retry))
-      throw new Error('XGESTION_BUILD_SCOPE_CHANGED');
-    return retry;
+    const attempts = [
+      { path: retryPath(directory), config: intent },
+      { path: worktreeRetryPath(directory), config: alternate && alternateIntent(intent) },
+    ];
+    let active = directory;
+    for (const { path, config } of attempts) {
+      const saved = await readJson(join(path, 'intent.json'));
+      if (!saved) continue;
+      if (active !== directory || !config || JSON.stringify(saved) !== JSON.stringify(config) || !samePath(await realpath(path), path))
+        throw new Error('XGESTION_BUILD_SCOPE_CHANGED');
+      active = path;
+    }
+    return active;
   }
-  async function canRetry(directory, scope, claim, intent) {
+  async function retryKind(directory, scope, claim, intent) {
     const phase = await readJson(join(directory, 'phase.json'));
-    if (!matches(phase, scope) || phase.phase !== 'blocked' || phase.validationFailed !== true ||
-        phase.reason !== 'XGESTION_BUILD_COMMAND_FAILED' || phase.pid !== claim?.pid || !processEnded(phase.pid)) return false;
+    if (!matches(phase, scope) || phase.phase !== 'blocked' || phase.reason !== 'XGESTION_BUILD_COMMAND_FAILED' ||
+        phase.pid !== claim?.pid || !processEnded(phase.pid)) return null;
     const proof = await readJson(join(directory, 'build-verified-before.json'));
-    verifyReservation(proof ?? {}, scope, intent.developmentRoot);
-    return true;
+    if (phase.validationFailed === true) {
+      verifyReservation(proof ?? {}, scope, intent.developmentRoot);
+      return 'validation';
+    }
+    if (!alternate || proof || await readJson(join(directory, 'verify.json'))) return null;
+    const prepare = await readJson(join(directory, 'prepare.json'));
+    const expected = { repoId: 'xgestion', developmentRoot: intent.developmentRoot,
+      owner: scope.owner, branch: scope.branch, commit: scope.commit };
+    if (JSON.stringify(prepare) !== JSON.stringify(expected)) return null;
+    const log = join(directory, 'build.log');
+    if ((await regularFile(log)).size > 1024) return null;
+    const result = JSON.parse((await readFile(log, 'utf8')).trim());
+    return result?.code === 'BUILD_WORKTREE_BUSY' ? 'worktree' : null;
   }
   let launching;
   return {
@@ -369,7 +393,7 @@ export function createXGestionBuild({ stateDir, route, powershell, workflowScrip
         const receipt = await readJson(join(active, 'sealed.json'));
         if (!receipt) {
           const claimed = await readJson(join(active, 'host-claim.json'));
-          return !claimed || samePath(active, directory) && await canRetry(directory, scope, claimed, intent)
+          return !claimed || samePath(active, directory) && await retryKind(directory, scope, claimed, intent)
             ? { state: 'absent', safeToRetry: true } : { state: 'unknown' };
         }
         const [, version, suffix = ''] = scope.branch.match(releaseBranch);
@@ -412,18 +436,19 @@ export function createXGestionBuild({ stateDir, route, powershell, workflowScrip
       let active = await activeAttempt(directory, config);
       const claimed = await readJson(join(active, 'host-claim.json'));
       if (claimed) {
-        if (!samePath(active, directory) || await readJson(join(directory, 'sealed.json')) ||
-            !await canRetry(directory, scope, claimed, config)) return;
-        active = retryPath(directory);
+        if (!samePath(active, directory) || await readJson(join(directory, 'sealed.json'))) return;
+        const retry = await retryKind(directory, scope, claimed, config);
+        if (!retry) return;
+        active = retry === 'worktree' ? worktreeRetryPath(directory) : retryPath(directory);
         await mkdir(active, { recursive: true, mode: 0o700 });
         if (!samePath(await realpath(active), active)) throw new Error('XGESTION_BUILD_STATE_INVALID');
-        try { await writeExclusive(join(active, 'intent.json'), config); }
+        try { await writeExclusive(join(active, 'intent.json'), retry === 'worktree' ? alternateIntent(config) : config); }
         catch (error) { if (error.code !== 'EEXIST') throw error; }
         active = await activeAttempt(directory, config);
       }
       // Only the helper that creates the attempt's host claim can run FAT.
       if (await readJson(join(active, 'host-claim.json'))) return;
-      const pid = await launch(config, active);
+      const pid = await launch(samePath(active, worktreeRetryPath(directory)) ? alternateIntent(config) : config, active);
       if (Number.isSafeInteger(pid) && pid > 0)
         launching = { ...scope, phase: 'freeze', pid, recordedAt: new Date().toISOString() };
     },

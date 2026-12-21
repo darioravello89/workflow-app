@@ -35,9 +35,9 @@ async function fixture(t, { corrupt = false, stop = false, buildScope = scope, o
   let launchCount = 0;
   const launch = async (config, directory) => {
     if (stop && launchCount++ === 0) return;
-    return runXGestionBuild(config, directory, async (_, command, cwd) => {
+    return runXGestionBuild(config, directory, async (_, command, cwd, log) => {
       calls.push(command);
-      if (command.includes('prepare')) await onPrepare();
+      if (command.includes('prepare')) await onPrepare(JSON.parse(await readFile(command.at(-1), 'utf8')), log);
       if (command.includes('prepare') || command.includes('verify')) return JSON.stringify(snapshot);
       if (command.includes('release')) {
         const { captures } = JSON.parse(await readFile(command.at(-1), 'utf8'));
@@ -131,6 +131,33 @@ test('does not restart a validation attempt if its host may still be running', a
   await assert.rejects(worker.apply('jar-seal', scope), /COMMAND_FAILED/);
   assert.equal((await worker.observe('jar-seal', scope)).state, 'unknown');
   await worker.apply('jar-seal', scope);
+  assert.equal(calls.filter(command => command.includes('-NoCopy')).length, 1);
+});
+
+test('uses the authorized alternate worktree once after a verified reservation conflict before FAT', async t => {
+  const rejected = new Error('XGESTION_BUILD_COMMAND_FAILED');
+  const { calls, options, root } = await fixture(t, { async onPrepare(input, log) {
+    if (!input.buildRoot) {
+      await writeFile(log, '{"code":"BUILD_WORKTREE_BUSY","message":"La copia está reservada a otra entrega."}\n');
+      throw rejected;
+    }
+    assert.equal(input.buildRoot, join(root, 'build'));
+  } });
+  const retryOptions = { ...options, retryBuildRoot: join(root, 'build'), processEnded: () => true };
+  await assert.rejects(createXGestionBuild(options).apply('jar-seal', scope), /COMMAND_FAILED/);
+  assert.equal((await createXGestionBuild(options).observe('jar-seal', scope)).state, 'unknown');
+  const recovered = createXGestionBuild(retryOptions);
+  const firstAttempt = join(options.stateDir, scope.cardId, scope.entryActionId);
+  assert.equal((await createXGestionBuild({ ...retryOptions, processEnded: () => false }).observe('jar-seal', scope)).state, 'unknown');
+  await writeFile(join(firstAttempt, 'verify.json'), '{}');
+  assert.equal((await recovered.observe('jar-seal', scope)).state, 'unknown');
+  await rm(join(firstAttempt, 'verify.json'));
+  assert.deepEqual(await recovered.observe('jar-seal', scope), { state: 'absent', safeToRetry: true });
+  await recovered.apply('jar-seal', scope);
+  assert.equal((await createXGestionBuild(retryOptions).observe('jar-seal', scope)).state, 'applied');
+  assert.equal((await createXGestionBuild(options).observe('jar-seal', scope)).state, 'unknown');
+  await recovered.apply('jar-seal', scope);
+  assert.equal(calls.filter(command => command.includes('prepare')).length, 2);
   assert.equal(calls.filter(command => command.includes('-NoCopy')).length, 1);
 });
 
