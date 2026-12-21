@@ -3,7 +3,7 @@ namespace WorkflowApp.Core;
 public sealed class ObservationService(ITrelloSource? trello, ICoordinatorReader coordinator, PilotOptions options,
     ObservationCache cache, string? startupWarning = null)
 {
-    private readonly EntryClassifier _classifier = new(options.LaneId, options.QaLaneIds);
+    private readonly EntryClassifier _classifier = new(options.LaneId, options.QaLaneIds, options.Routes);
     private readonly SemaphoreSlim _refresh = new(1, 1);
     private DateTimeOffset _nextAllowedRead = DateTimeOffset.MinValue;
 
@@ -155,7 +155,12 @@ public sealed class ObservationService(ITrelloSource? trello, ICoordinatorReader
         if (active && previous is not null && !previous.IsStale && previous.EnteredAt.HasValue && entries.Count == 0 &&
             card.LastActivity.HasValue && card.LastActivity == previous.TrelloLastActivity)
             return [await WithCoordinatorAsync(EntryClassifier.WithTrelloStatus(previous with
-                { Name = card.Name, VerifiedAt = DateTimeOffset.UtcNow }), ct).ConfigureAwait(false)];
+            {
+                Name = card.Name,
+                VerifiedAt = DateTimeOffset.UtcNow,
+                XGestionVersion = _classifier.XGestionVersion(card),
+                Requirement = previous.Kind == EntryKind.FirstIteration ? card.Description : null
+            }), ct).ConfigureAwait(false)];
 
         var history = await source.GetCardHistoryAsync(card.Id, ct).ConfigureAwait(false);
         var current = _classifier.Classify(card, history);
@@ -167,6 +172,7 @@ public sealed class ObservationService(ITrelloSource? trello, ICoordinatorReader
             rows.Add(_classifier.Classify(card, history, id) with
             {
                 PreExisting = previous?.AdmissionId == id && previous.PreExisting,
+                XGestionVersion = previous?.AdmissionId == id ? previous.XGestionVersion : null,
                 VerifiedAt = DateTimeOffset.UtcNow,
                 IsInLane = false
             });

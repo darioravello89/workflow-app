@@ -6,7 +6,6 @@ using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
-using System.Windows.Media.Imaging;
 using WorkflowApp.Core;
 
 namespace WorkflowApp.Desktop;
@@ -219,15 +218,7 @@ public partial class WorkflowApprovalsWindow : Window
             if (_closed) return;
             try
             {
-                using var bytes = new MemoryStream(data, writable: false);
-                var preview = new BitmapImage();
-                preview.BeginInit();
-                preview.CacheOption = BitmapCacheOption.OnLoad;
-                preview.DecodePixelWidth = 1280;
-                preview.StreamSource = bytes;
-                preview.EndInit();
-                preview.Freeze();
-                PrototypePreview.Source = preview;
+                PrototypePreview.Source = CardPrototypesWindow.Decode(data);
                 AutomationProperties.SetName(PrototypePreview, image.Name);
                 PrototypeFrame.Visibility = Visibility.Visible;
                 PrototypeFrame.BringIntoView();

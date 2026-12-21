@@ -97,6 +97,38 @@
                 </DataTrigger>
             </Style.Triggers>
         </Style>
+        <Style x:Key="VersionBadge" TargetType="Border" BasedOn="{StaticResource PhaseBadge}">
+            <Setter Property="Background" Value="{StaticResource BlueTint}"/>
+            <Setter Property="TextElement.Foreground" Value="{StaticResource Navy}"/>
+            <Setter Property="Padding" Value="6,2"/>
+            <Setter Property="Margin" Value="8,0,0,0"/>
+            <Setter Property="VerticalAlignment" Value="Center"/>
+            <Setter Property="ToolTip" Value="Versión de XGestión"/>
+        </Style>
+        <Style x:Key="DetailSection" TargetType="Border">
+            <Setter Property="BorderBrush" Value="{StaticResource Line}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="7"/>
+            <Setter Property="Padding" Value="12"/>
+            <Setter Property="Margin" Value="0,0,0,9"/>
+        </Style>
+        <Style x:Key="DetailHeading" TargetType="TextBlock">
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Margin" Value="0,0,0,4"/>
+        </Style>
+        <Style x:Key="DetailExpander" TargetType="Expander">
+            <Setter Property="Foreground" Value="{StaticResource Accent}"/>
+            <Setter Property="FontSize" Value="13"/>
+            <Setter Property="Margin" Value="0,6,0,0"/>
+        </Style>
+        <Style x:Key="IconAction" TargetType="Button" BasedOn="{StaticResource Action}">
+            <Setter Property="Width" Value="34"/>
+            <Setter Property="Height" Value="34"/>
+            <Setter Property="MinHeight" Value="34"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="FontFamily" Value="Segoe MDL2 Assets"/>
+            <Setter Property="FontSize" Value="16"/>
+        </Style>
         <Style x:Key="ApprovalCountBadge" TargetType="Border" BasedOn="{StaticResource Badge}">
             <Setter Property="Background" Value="{StaticResource BlueTint}"/>
             <Setter Property="TextElement.Foreground" Value="{StaticResource Navy}"/>
@@ -279,8 +311,13 @@
                             <ListBox.ItemTemplate>
                                 <DataTemplate>
                                     <StackPanel>
-                                        <TextBlock Text="{Binding KindLabel}" Style="{StaticResource SmallLabel}" Foreground="{StaticResource Accent}"
-                                                   Margin="0,0,0,3"/>
+                                        <WrapPanel Margin="0,0,0,3">
+                                            <TextBlock Text="{Binding KindLabel}" Style="{StaticResource SmallLabel}"
+                                                       Foreground="{StaticResource Accent}" VerticalAlignment="Center"/>
+                                            <Border Style="{StaticResource VersionBadge}" Visibility="{Binding VersionVisibility}">
+                                                <TextBlock Text="{Binding Observation.XGestionVersion}" FontSize="11" FontWeight="SemiBold"/>
+                                            </Border>
+                                        </WrapPanel>
                                         <TextBlock Text="{Binding Observation.Name}" FontWeight="SemiBold"
                                                    TextWrapping="Wrap" TextTrimming="CharacterEllipsis" MaxHeight="44"/>
                                         <Grid Margin="0,6,0,0">
@@ -368,74 +405,92 @@
                         <ScrollViewer x:Name="DetailScroller" Visibility="Collapsed" VerticalScrollBarVisibility="Auto"
                                       HorizontalScrollBarVisibility="Disabled" Padding="22">
                             <StackPanel>
-                                <TextBlock x:Name="DetailKind" Style="{StaticResource SmallLabel}" Foreground="{StaticResource Accent}"/>
+                                <DockPanel Margin="0,0,0,4">
+                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="10,0,0,0">
+                                        <Button Style="{StaticResource IconAction}" Content="&#xE81C;"
+                                                ToolTip="Ver actividad y evidencia" AutomationProperties.Name="Ver actividad y evidencia"
+                                                Click="Activity_Click" Margin="0,0,5,0"/>
+                                        <Button x:Name="OpenCard" Style="{StaticResource IconAction}" Content="&#xE8A7;"
+                                                ToolTip="Abrir en Trello" AutomationProperties.Name="Abrir en Trello" Click="OpenCardLink_Click"/>
+                                    </StackPanel>
+                                    <WrapPanel VerticalAlignment="Center">
+                                        <TextBlock x:Name="DetailKind" Style="{StaticResource SmallLabel}"
+                                                   Foreground="{StaticResource Accent}" VerticalAlignment="Center"/>
+                                        <Border x:Name="DetailVersionBadge" Style="{StaticResource VersionBadge}">
+                                            <TextBlock x:Name="DetailVersion" FontSize="11" FontWeight="SemiBold"/>
+                                        </Border>
+                                    </WrapPanel>
+                                </DockPanel>
                                 <TextBlock x:Name="DetailTitle" FontSize="24" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,3,0,10"/>
-                                <Border Background="{StaticResource TintedSurface}" BorderBrush="{StaticResource Line}" BorderThickness="1"
-                                        CornerRadius="7" Padding="12">
+                                <WrapPanel Margin="0,0,0,8">
+                                    <Border x:Name="DetailPhaseBadge" Style="{StaticResource PhaseBadge}" VerticalAlignment="Center">
+                                        <TextBlock x:Name="DetailStatus" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap"
+                                                   AutomationProperties.LiveSetting="Polite"/>
+                                    </Border>
+                                    <ProgressBar x:Name="DetailProgressBar" Style="{StaticResource WorkflowProgressBar}"
+                                                 Width="66" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                                    <TextBlock x:Name="DetailProgressText" Style="{StaticResource SmallLabel}" TextWrapping="Wrap"
+                                               Margin="7,0,0,0" VerticalAlignment="Center" AutomationProperties.LiveSetting="Polite"/>
+                                </WrapPanel>
+                                <TextBlock x:Name="DetailBlocker" Foreground="{StaticResource Warning}" TextWrapping="Wrap"
+                                           Margin="0,0,0,9" AutomationProperties.LiveSetting="Polite"/>
+
+                                <Border Style="{StaticResource DetailSection}" Background="{StaticResource TintedSurface}">
                                     <StackPanel>
-                                        <Grid Margin="0,0,0,10">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="*"/>
-                                            </Grid.ColumnDefinitions>
-                                            <Border x:Name="DetailPhaseBadge" Style="{StaticResource PhaseBadge}" VerticalAlignment="Center">
-                                                <TextBlock x:Name="DetailStatus" FontSize="15" FontWeight="SemiBold" TextWrapping="Wrap"
-                                                           AutomationProperties.LiveSetting="Polite"/>
-                                            </Border>
-                                            <TextBlock Grid.Column="1" x:Name="DetailDuration" Style="{StaticResource SmallLabel}"
-                                                       TextWrapping="Wrap" Margin="10,0,0,0" VerticalAlignment="Center"/>
-                                        </Grid>
-                                        <TextBlock x:Name="DetailProgressText" Style="{StaticResource SmallLabel}"
-                                                   TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
-                                        <ProgressBar x:Name="DetailProgressBar" Style="{StaticResource WorkflowProgressBar}" Margin="0,5,0,0"/>
-                                        <Grid Margin="0,12,0,0">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="105"/>
-                                                <ColumnDefinition Width="*"/>
-                                            </Grid.ColumnDefinitions>
-                                            <Grid.RowDefinitions>
-                                                <RowDefinition Height="Auto"/>
-                                                <RowDefinition Height="Auto"/>
-                                                <RowDefinition Height="Auto"/>
-                                            </Grid.RowDefinitions>
-                                            <TextBlock Text="Quién debe actuar" Style="{StaticResource SmallLabel}"
-                                                       TextWrapping="Wrap" Margin="0,2,8,6"/>
-                                            <TextBlock Grid.Column="1" x:Name="DetailOwner" Style="{StaticResource Value}"
-                                                       FontWeight="SemiBold" Margin="0,0,0,6"/>
-                                            <TextBlock Grid.Row="1" Text="Qué falta" Style="{StaticResource SmallLabel}" Margin="0,2,8,6"/>
-                                            <TextBlock Grid.Row="1" Grid.Column="1" x:Name="DetailPending" Style="{StaticResource Value}"
-                                                       Margin="0,0,0,6"/>
-                                            <TextBlock Grid.Row="2" Text="Bloqueo o espera" Style="{StaticResource SmallLabel}" TextWrapping="Wrap" Margin="0,2,8,0"/>
-                                            <TextBlock Grid.Row="2" Grid.Column="1" x:Name="DetailBlocker" Style="{StaticResource Value}"/>
-                                        </Grid>
+                                        <TextBlock x:Name="DetailWorkHeading" Style="{StaticResource DetailHeading}"/>
+                                        <TextBlock x:Name="DetailWorkSummary" Style="{StaticResource Value}"/>
+                                        <Expander x:Name="WorkDetails" Style="{StaticResource DetailExpander}">
+                                            <TextBlock x:Name="DetailWorkText" Style="{StaticResource Value}" Margin="0,7,0,0"/>
+                                        </Expander>
                                     </StackPanel>
                                 </Border>
-                                <TextBlock x:Name="DetailAdmission" Foreground="{StaticResource Muted}" FontSize="12"
-                                           TextWrapping="Wrap" Margin="0,8,0,4"/>
-                                <TextBlock x:Name="OpenCard">
-                                    <Hyperlink x:Name="OpenCardLink" Click="OpenCardLink_Click" Foreground="{StaticResource Accent}">Abrir en Trello</Hyperlink>
-                                </TextBlock>
-                                <TextBlock x:Name="DetailVerified" Foreground="{StaticResource Muted}" FontSize="12"
-                                           TextWrapping="Wrap" Margin="0,4,0,18"/>
-                                <TextBlock Text="Evidencia" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,6"/>
-                                <TextBlock x:Name="EvidenceEmpty" Text="Todavía no hay evidencia disponible."
-                                           Foreground="{StaticResource Muted}" Visibility="Collapsed"/>
-                                <ItemsControl x:Name="EvidenceList">
-                                    <ItemsControl.ItemTemplate>
-                                        <DataTemplate>
-                                            <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="0,8,0,9">
-                                                <StackPanel>
-                                                    <TextBlock Text="{Binding Caption}" Style="{StaticResource SmallLabel}" TextWrapping="Wrap"/>
-                                                    <TextBlock Text="{Binding Evidence.Summary}" TextWrapping="Wrap" Margin="0,3,0,0"/>
-                                                    <TextBlock Margin="0,4,0,0" Visibility="{Binding LinkVisibility}">
-                                                        <Hyperlink Tag="{Binding Link}" Click="EvidenceLink_Click"
-                                                                   Foreground="{StaticResource Accent}">Abrir evidencia</Hyperlink>
-                                                    </TextBlock>
-                                                </StackPanel>
-                                            </Border>
-                                        </DataTemplate>
-                                    </ItemsControl.ItemTemplate>
-                                </ItemsControl>
+                                <Border x:Name="PrototypesSection" Style="{StaticResource DetailSection}">
+                                    <DockPanel>
+                                        <Button DockPanel.Dock="Right" Style="{StaticResource Action}" Content="Ver prototipos"
+                                                Click="CardPrototypes_Click" Margin="8,0,0,0"/>
+                                        <StackPanel VerticalAlignment="Center">
+                                            <TextBlock Text="Prototipos" Style="{StaticResource DetailHeading}" Margin="0"/>
+                                            <TextBlock Text="Revisiones de XPortal" Style="{StaticResource SmallLabel}" TextWrapping="Wrap"/>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
+                                <Border Style="{StaticResource DetailSection}">
+                                    <StackPanel>
+                                        <TextBlock Text="Qué va a hacer" Style="{StaticResource DetailHeading}"/>
+                                        <TextBlock x:Name="DetailNextSummary" Style="{StaticResource Value}"/>
+                                        <Expander x:Name="NextDetails" Header="Ver plan completo" Style="{StaticResource DetailExpander}">
+                                            <TextBlock x:Name="DetailPending" Style="{StaticResource Value}" Margin="0,7,0,0"/>
+                                        </Expander>
+                                    </StackPanel>
+                                </Border>
+                                <Expander x:Name="ActivityDetails" Header="Actividad, evidencia y datos del ingreso"
+                                          Style="{StaticResource DetailExpander}" Foreground="{StaticResource Muted}">
+                                    <StackPanel Margin="0,9,0,0">
+                                        <TextBlock x:Name="DetailOwner" Style="{StaticResource Value}" Margin="0,0,0,4"/>
+                                        <TextBlock x:Name="DetailDuration" Style="{StaticResource SmallLabel}" TextWrapping="Wrap"/>
+                                        <TextBlock x:Name="DetailAdmission" Style="{StaticResource SmallLabel}" TextWrapping="Wrap" Margin="0,4,0,0"/>
+                                        <TextBlock x:Name="DetailVerified" Style="{StaticResource SmallLabel}" TextWrapping="Wrap" Margin="0,4,0,10"/>
+                                        <TextBlock Text="Evidencia" Style="{StaticResource DetailHeading}"/>
+                                        <TextBlock x:Name="EvidenceEmpty" Text="Todavía no hay evidencia disponible."
+                                                   Foreground="{StaticResource Muted}" Visibility="Collapsed"/>
+                                        <ItemsControl x:Name="EvidenceList">
+                                            <ItemsControl.ItemTemplate>
+                                                <DataTemplate>
+                                                    <Border BorderBrush="{StaticResource Line}" BorderThickness="0,0,0,1" Padding="0,8,0,9">
+                                                        <StackPanel>
+                                                            <TextBlock Text="{Binding Caption}" Style="{StaticResource SmallLabel}" TextWrapping="Wrap"/>
+                                                            <TextBlock Text="{Binding Evidence.Summary}" TextWrapping="Wrap" Margin="0,3,0,0"/>
+                                                            <TextBlock Margin="0,4,0,0" Visibility="{Binding LinkVisibility}">
+                                                                <Hyperlink Tag="{Binding Link}" Click="EvidenceLink_Click"
+                                                                           Foreground="{StaticResource Accent}">Abrir evidencia</Hyperlink>
+                                                            </TextBlock>
+                                                        </StackPanel>
+                                                    </Border>
+                                                </DataTemplate>
+                                            </ItemsControl.ItemTemplate>
+                                        </ItemsControl>
+                                    </StackPanel>
+                                </Expander>
                             </StackPanel>
                         </ScrollViewer>
                     </Grid>

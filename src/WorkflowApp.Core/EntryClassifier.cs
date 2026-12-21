@@ -2,7 +2,7 @@ using System.Text.RegularExpressions;
 
 namespace WorkflowApp.Core;
 
-public sealed partial class EntryClassifier(string laneId, IEnumerable<string> qaLaneIds)
+public sealed partial class EntryClassifier(string laneId, IEnumerable<string> qaLaneIds, IReadOnlyList<TrelloRoute>? routes = null)
 {
     private readonly HashSet<string> _qaLanes = new(qaLaneIds, StringComparer.OrdinalIgnoreCase);
 
@@ -63,8 +63,37 @@ public sealed partial class EntryClassifier(string laneId, IEnumerable<string> q
 
         var result = new CardObservation(card.Id, card.Name, card.ShortLink, entry.Id, entry.At, kind,
             inLane && latestAdmission == index, false, false, "", "", null, null, null,
-            evidence, subsequentQa is not null, card.LastActivity);
+            evidence, subsequentQa is not null, card.LastActivity,
+            XGestionVersion: latestAdmission == index ? XGestionVersion(card) : null,
+            Requirement: kind == EntryKind.FirstIteration ? card.Description : null,
+            QaFeedback: kind is EntryKind.QaCorrection or EntryKind.QaDiagnostic ? feedback?.Text : null);
         return WithTrelloStatus(result, inQa: !asOfEntry && latestAdmission == index && !card.Closed && _qaLanes.Contains(card.ListId));
+    }
+
+    internal string? XGestionVersion(TrelloCard card)
+    {
+        var labels = card.Labels ?? [];
+        var explicitRoutes = (routes ?? []).Where(route => route is not null && labels.Any(label => label.Id == route.LabelId))
+            .Select(route => (route.Source, route.Branch)).Distinct().ToArray();
+        if (explicitRoutes.Length > 0)
+        {
+            return explicitRoutes is [("xgestion", var branch)] ? branch switch
+            {
+                "release/189-lts" => "189 LTS",
+                "release/189" => "189",
+                "release/190" => "190",
+                _ => null
+            } : null;
+        }
+
+        var versions = labels.Select(label => label.Name.Trim().ToLowerInvariant() switch
+        {
+            "189-lts" => "189 LTS",
+            "v189" => "189",
+            "v190" => "190",
+            _ => null
+        }).OfType<string>().Distinct().ToArray();
+        return versions is [var version] ? version : null;
     }
 
     public static CardObservation Incomplete(TrelloCard card, bool inLane) => WithTrelloStatus(

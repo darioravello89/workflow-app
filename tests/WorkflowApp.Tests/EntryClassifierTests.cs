@@ -23,6 +23,8 @@ public class EntryClassifierTests
 
         Assert.Equal(EntryKind.FirstIteration, initial.Kind);
         Assert.Equal(EntryKind.QaCorrection, correction.Kind);
+        Assert.Null(initial.QaFeedback);
+        Assert.Contains("E1.1 FAIL", correction.QaFeedback);
         Assert.True(correction.FeedbackResolved);
         Assert.Contains(correction.Evidence, item => item.Url?.EndsWith("action-action-5") == true);
         Assert.DoesNotContain(initial.Evidence, item => item.Url?.EndsWith("action-action-5") == true);
@@ -58,8 +60,12 @@ public class EntryClassifierTests
         TrelloAction[] history = [Event(1, "createCard", to: Dev), Event(2, "updateCard", Dev, Qa),
             Event(3, "updateCard", Qa, Dev), Event(4, "commentCard", text: "QA 2\nE1.1 FAIL")];
 
-        Assert.Equal(EntryKind.QaCorrection, Classifier.Classify(Card, history).Kind);
-        Assert.Equal(EntryKind.QaDiagnostic, Classifier.Classify(Card, history, "action-3", asOfEntry: true).Kind);
+        var current = Classifier.Classify(Card, history);
+        var replay = Classifier.Classify(Card, history, "action-3", asOfEntry: true);
+        Assert.Equal(EntryKind.QaCorrection, current.Kind);
+        Assert.Contains("E1.1 FAIL", current.QaFeedback);
+        Assert.Equal(EntryKind.QaDiagnostic, replay.Kind);
+        Assert.Null(replay.QaFeedback);
         Assert.Equal(EntryKind.FirstIteration, Classifier.Classify(Card, history, "action-1", asOfEntry: true).Kind);
     }
 

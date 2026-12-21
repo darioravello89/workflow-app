@@ -35,6 +35,7 @@ public partial class MainWindow : Window
     private bool _readingApprovalBadge;
     private Task? _approvalRead;
     private CardObservation? _replayedCard;
+    private CardObservation? _displayedCard;
     private Uri? _detailsLink;
 
     internal event Action<int?, string>? ApprovalBadgeChanged;
@@ -81,7 +82,16 @@ public partial class MainWindow : Window
 
     private async void RefreshButton_Click(object sender, RoutedEventArgs e) => await RefreshAsync();
 
-    private async void ApprovalsButton_Click(object sender, RoutedEventArgs e)
+    private async void ApprovalsButton_Click(object sender, RoutedEventArgs e) =>
+        await ShowApprovalWindowAsync(() => new WorkflowApprovalsWindow(_approvals), refreshBadge: true);
+
+    private async void CardPrototypes_Click(object sender, RoutedEventArgs e)
+    {
+        if (_displayedCard is { Kind: EntryKind.FirstIteration } card)
+            await ShowApprovalWindowAsync(() => new CardPrototypesWindow(_approvals, card), refreshBadge: false);
+    }
+
+    private async Task ShowApprovalWindowAsync(Func<Window> createWindow, bool refreshBadge)
     {
         if (_closed || _approvalWindowOpen) return;
         _approvalWindowOpen = true;
@@ -89,7 +99,12 @@ public partial class MainWindow : Window
         try
         {
             if (_approvalRead is { } reading) await reading;
-            if (!_closed) new WorkflowApprovalsWindow(_approvals) { Owner = this }.ShowDialog();
+            if (!_closed)
+            {
+                var window = createWindow();
+                window.Owner = this;
+                window.ShowDialog();
+            }
         }
         finally
         {
@@ -97,7 +112,7 @@ public partial class MainWindow : Window
             if (!_closed)
             {
                 ApprovalsButton.IsEnabled = true;
-                await RefreshApprovalBadgeAsync();
+                if (refreshBadge) await RefreshApprovalBadgeAsync();
             }
         }
     }
@@ -268,6 +283,13 @@ public partial class MainWindow : Window
 
     private void RenderDetail(CardObservation? card, bool showHistory = false)
     {
+        if (card?.CardId != _displayedCard?.CardId || card?.AdmissionId != _displayedCard?.AdmissionId)
+        {
+            WorkDetails.IsExpanded = false;
+            NextDetails.IsExpanded = false;
+            ActivityDetails.IsExpanded = false;
+        }
+        _displayedCard = card;
         DetailEmpty.Visibility = card is null ? Visibility.Visible : Visibility.Collapsed;
         DetailScroller.Visibility = card is null ? Visibility.Collapsed : Visibility.Visible;
 
@@ -285,6 +307,18 @@ public partial class MainWindow : Window
         var replay = ReferenceEquals(card, _replayedCard);
         DetailTitle.Text = card.Name;
         DetailKind.Text = $"{KindLabel(card.Kind)}{(replay ? " · Consulta histórica" : "")}";
+        DetailVersion.Text = card.XGestionVersion ?? "";
+        DetailVersionBadge.Visibility = card.XGestionVersion is null ? Visibility.Collapsed : Visibility.Visible;
+        var details = CardDetails.From(card);
+        DetailWorkHeading.Text = details.WorkHeading;
+        DetailWorkSummary.Text = details.Work.Summary;
+        DetailWorkText.Text = details.Work.FullText ?? "";
+        WorkDetails.Header = details.ShowPrototypes ? "Ver alcance del requerimiento" : "Ver puntos de QA";
+        WorkDetails.Visibility = details.Work.FullText is null ? Visibility.Collapsed : Visibility.Visible;
+        PrototypesSection.Visibility = details.ShowPrototypes ? Visibility.Visible : Visibility.Collapsed;
+        DetailNextSummary.Text = details.Next.Summary;
+        DetailPending.Text = details.Next.FullText ?? "";
+        NextDetails.Visibility = details.Next.FullText is null ? Visibility.Collapsed : Visibility.Visible;
         var admission = card.EnteredAt is { } entered
             ? $"Ingreso registrado el {FormatTime(entered)}"
             : "Fecha de ingreso sin verificar";
@@ -302,15 +336,16 @@ public partial class MainWindow : Window
         DetailStatus.Text = progress.Label;
         DetailPhaseBadge.Tag = progress.Tone;
         DetailDuration.Text = FormatElapsedTime(card, refreshFailed);
-        DetailProgressText.Text = FormatProgress(progress);
+        DetailProgressText.Text = progress.Percent is { } percent ? FormatPercent(percent) : "";
+        DetailProgressText.Visibility = progress.Percent.HasValue ? Visibility.Visible : Visibility.Collapsed;
         DetailProgressBar.Value = progress.Percent ?? 0;
         DetailProgressBar.Visibility = progress.Percent.HasValue ? Visibility.Visible : Visibility.Collapsed;
-        DetailPending.Text = card.Pending;
-        DetailBlocker.Text = string.IsNullOrWhiteSpace(card.Blocker) ? "Sin bloqueo identificado" : card.Blocker;
+        DetailBlocker.Text = card.Blocker ?? "";
+        DetailBlocker.Visibility = string.IsNullOrWhiteSpace(card.Blocker) ? Visibility.Collapsed : Visibility.Visible;
         DetailOwner.Text = card.Owner switch
         {
-            "Operador" => "Vos",
-            { Length: > 0 } owner => owner,
+            "Operador" => "Quién debe actuar · Vos",
+            { Length: > 0 } owner => $"Quién debe actuar · {owner}",
             _ => "Responsable por confirmar",
         };
         var readAt = card.VerifiedAt is { } verified
@@ -437,6 +472,12 @@ public partial class MainWindow : Window
 
     private void OpenCardLink_Click(object sender, RoutedEventArgs e) => OpenTrello(_detailsLink);
 
+    private void Activity_Click(object sender, RoutedEventArgs e)
+    {
+        ActivityDetails.IsExpanded = !ActivityDetails.IsExpanded;
+        if (ActivityDetails.IsExpanded) ActivityDetails.BringIntoView();
+    }
+
     private void EvidenceLink_Click(object sender, RoutedEventArgs e) => OpenTrello((sender as Hyperlink)?.Tag as Uri);
 
     private void OpenTrello(Uri? uri)
@@ -534,12 +575,15 @@ public partial class MainWindow : Window
 
         public CardObservation Observation { get; } = observation;
         public string KindLabel => MainWindow.KindLabel(Observation.Kind);
+        public Visibility VersionVisibility => Observation.XGestionVersion is null ? Visibility.Collapsed : Visibility.Visible;
         public string PhaseBadge => _progress.Label;
         public string PhaseTone => _progress.Tone;
         public int ProgressValue => _progress.Percent ?? 0;
         public Visibility ProgressVisibility => _progress.Percent.HasValue ? Visibility.Visible : Visibility.Collapsed;
         public string ProgressText => _progress.Percent is { } percent ? FormatPercent(percent) : "";
-        public string AccessibleName => $"{Observation.Name}. {PhaseBadge}. {FormatProgress(_progress)}";
+        public string AccessibleName => Observation.XGestionVersion is { } version
+            ? $"{Observation.Name}. XGestión {version}. {PhaseBadge}. {FormatProgress(_progress)}"
+            : $"{Observation.Name}. {PhaseBadge}. {FormatProgress(_progress)}";
         public string? StatusDetail => Observation.IsStale || refreshFailed
             ? "Último estado conocido · puede estar desactualizado"
             : _progress.Tone is "Blocked" or "Paused" or "Waiting" ? Observation.Blocker : null;

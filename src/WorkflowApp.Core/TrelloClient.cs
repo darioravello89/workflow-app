@@ -5,7 +5,9 @@ using System.Text.Json;
 
 namespace WorkflowApp.Core;
 
-public sealed record TrelloCard(string Id, string Name, string ShortLink, string ListId, string BoardId, DateTimeOffset? LastActivity, bool Closed = false);
+public sealed record TrelloCard(string Id, string Name, string ShortLink, string ListId, string BoardId,
+    DateTimeOffset? LastActivity, bool Closed = false, string? Description = null, IReadOnlyList<TrelloLabel>? Labels = null);
+public sealed record TrelloLabel(string Id, string Name);
 
 public sealed record TrelloAction(string Id, string CardId, string Type, DateTimeOffset At, string? FromListId, string? ToListId, string? Text);
 
@@ -29,7 +31,7 @@ public sealed class TrelloClient(HttpClient http, string boardId, string laneId,
 {
     private const string BaseUrl = "https://api.trello.com/1/";
     private const int PageSize = 100;
-    private const string CardFields = "fields=id,name,shortLink,idList,idBoard,dateLastActivity,closed";
+    private const string CardFields = "fields=id,name,shortLink,idList,idBoard,dateLastActivity,closed,desc,labels";
     private const string ListTransitions = "createCard,copyCard,convertToCardFromCheckItem,emailCard,updateCard:idList,moveCardFromBoard,moveCardToBoard";
     private const string ActionFields = "fields=id,type,date,data&member=false&memberCreator=false";
 
@@ -132,7 +134,16 @@ public sealed class TrelloClient(HttpClient http, string boardId, string laneId,
     private static TrelloCard ReadCard(JsonElement card) => new(
         RequiredText(card, "id"), RequiredText(card, "name"), RequiredText(card, "shortLink"),
         RequiredText(card, "idList"), RequiredText(card, "idBoard"), Date(card, "dateLastActivity"),
-        Property(card, "closed").ValueKind == JsonValueKind.True);
+        Property(card, "closed").ValueKind == JsonValueKind.True, Text(card, "desc"), ReadLabels(card));
+
+    private static IReadOnlyList<TrelloLabel> ReadLabels(JsonElement card)
+    {
+        var labels = Property(card, "labels");
+        if (labels.ValueKind != JsonValueKind.Array) return [];
+        return labels.EnumerateArray()
+            .Select(label => new TrelloLabel(Text(label, "id") ?? "", Text(label, "name") ?? ""))
+            .Where(label => label.Id.Length > 0).ToArray();
+    }
 
     private static TrelloAction ReadAction(JsonElement action)
     {

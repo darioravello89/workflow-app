@@ -151,6 +151,38 @@ public sealed class WorkflowApprovalClientTests
             client.ImageAsync(question with { Images = [wrongImage] }, wrongImage, default));
     }
 
+    [Theory]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaa", 2, "Abc12345", true)]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaa", 2, "Abc12345/25914-exclusiones", true)]
+    [InlineData("bbbbbbbbbbbbbbbbbbbbbbbb", 2, "Abc12345", false)]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaa", 3, "Abc12345", false)]
+    [InlineData("aaaaaaaaaaaaaaaaaaaaaaaa", 2, "Abc12346", false)]
+    public async Task ShowsOnlyTheCurrentPrototypeForTheExactFirstAdmission(string linkedAdmission, int currentRevision,
+        string linkedCard, bool expected)
+    {
+        const string cardId = "cccccccccccccccccccccccc";
+        const string admission = "aaaaaaaaaaaaaaaaaaaaaaaa";
+        const string title = "25914 - Exclusiones";
+        var detail = new
+        {
+            id = QuestionId, revision = 2, currentRevision, hash = Hash, title, kind = "decision", state = "answered",
+            key = $"workflow-app:decision:{cardId}:{linkedAdmission}", cardUrl = $"https://trello.com/c/{linkedCard}",
+            images = new[] { new WorkflowApprovalImage(0, "Prototipo.png", "image/png", Hash) }
+        };
+        using var handler = new Backend(HttpStatusCode.OK, detail) { PrototypeDetail = detail };
+        using var http = new HttpClient(handler);
+        var client = new WorkflowApprovalClient(http);
+        await client.SignInAsync("reviewer", "fixture-password", default);
+        var card = new CardObservation(cardId, title, "Abc12345", admission, null, EntryKind.FirstIteration, true, false,
+            false, "Desarrollo", "", null, null, null, []);
+
+        Assert.Null(await client.CardPrototypesAsync(card with { Kind = EntryKind.QaCorrection }, default));
+        Assert.Equal(0, handler.DetailGets);
+        Assert.Equal(expected, await client.CardPrototypesAsync(card, default) is not null);
+        Assert.Equal(1, handler.DetailGets);
+        Assert.Equal(0, handler.AnswerPosts);
+    }
+
     private static object Detail(string state, string? decision = null, string? comment = null) => new
     {
         id = QuestionId, revision = 2, currentRevision = 2, hash = Hash, title = "Prototipo", kind = "definition", state,
@@ -170,6 +202,7 @@ public sealed class WorkflowApprovalClientTests
     private sealed class Backend(HttpStatusCode? answerStatus, object current) : HttpMessageHandler
     {
         public int PendingCount { get; set; }
+        public object? PrototypeDetail { get; init; }
         public bool RememberSession { get; init; }
         public bool RejectRefresh { get; init; }
         public int Logins { get; private set; }
@@ -212,12 +245,17 @@ public sealed class WorkflowApprovalClientTests
             }
             if (path == Questions && request.Method == HttpMethod.Get)
             {
+                if (PrototypeDetail is not null)
+                    return Ok(new { items = request.RequestUri.Query == "?history=true" ? new[] { PrototypeDetail } : [] });
                 Assert.Equal("?history=false", request.RequestUri.Query);
                 Assert.Equal("scoped-access-token", request.Headers.Authorization?.Parameter);
                 return Ok(new { items = Enumerable.Range(0, PendingCount).Select(_ => Detail("pending")) });
             }
             if (path == $"{Questions}/{QuestionId}" && request.Method == HttpMethod.Get)
-                return Ok(++DetailGets == 1 ? Detail("pending") : current);
+            {
+                DetailGets++;
+                return Ok(PrototypeDetail ?? (DetailGets == 1 ? Detail("pending") : current));
+            }
             if (path == $"{Questions}/{QuestionId}/images/0" && request.Method == HttpMethod.Get)
                 return Ok(new { mimeType = "image/png", base64 = "iVBORw0KGgo=" });
             if (path == $"{Questions}/{QuestionId}/answer" && request.Method == HttpMethod.Post)

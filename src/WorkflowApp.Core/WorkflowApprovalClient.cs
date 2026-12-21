@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace WorkflowApp.Core;
 
@@ -10,7 +11,7 @@ public sealed record WorkflowApprovalItem(Guid Id, int Revision, string Title, s
 
 public sealed record WorkflowApprovalDetail(Guid Id, int Revision, int CurrentRevision, string Hash, string Title,
     string Kind, string State, string Summary, string Flow, string DataChanges, WorkflowApprovalResponse? Answer,
-    IReadOnlyList<WorkflowApprovalImage> Images, DateTimeOffset? AnsweredAt = null);
+    IReadOnlyList<WorkflowApprovalImage> Images, DateTimeOffset? AnsweredAt = null, string? Key = null, string? CardUrl = null);
 
 public sealed record WorkflowApprovalImage(int Index, string Name, string MimeType, string Sha256);
 public sealed record WorkflowApprovalResponse(string Decision, string Comment);
@@ -28,7 +29,7 @@ public interface IWorkflowApprovalSessionStore
     void Clear();
 }
 
-public sealed class WorkflowApprovalClient(HttpClient http, IWorkflowApprovalSessionStore? sessionStore = null)
+public sealed partial class WorkflowApprovalClient(HttpClient http, IWorkflowApprovalSessionStore? sessionStore = null)
 {
     // The approvals window serializes operations on this in-memory session.
     private static readonly Uri Api = new("https://backend.xsoft-sistemas.com/api/mobile/v1/");
@@ -131,6 +132,45 @@ public sealed class WorkflowApprovalClient(HttpClient http, IWorkflowApprovalSes
 
     public async Task<WorkflowApprovalDetail> DetailAsync(Guid id, CancellationToken cancellationToken) =>
         VerifyDetail(id, await GetAsync<WorkflowApprovalDetail>($"{Questions}/{id:D}", cancellationToken));
+
+    public async Task<WorkflowApprovalDetail?> CardPrototypesAsync(CardObservation card, CancellationToken cancellationToken)
+    {
+        if (card.Kind != EntryKind.FirstIteration || !IsTrelloId(card.CardId) || !IsTrelloId(card.AdmissionId) ||
+            card.ShortLink.Length != 8 || !card.ShortLink.All(char.IsAsciiLetterOrDigit)) return null;
+
+        var ticket = TicketPrefix().Match(card.Name);
+        var subject = card.Name[ticket.Length..].Trim();
+        var cardUrl = $"https://trello.com/c/{card.ShortLink}";
+        var seen = new HashSet<Guid>();
+        foreach (var history in new[] { false, true })
+        {
+            var items = await ListAsync(history, cancellationToken);
+            foreach (var item in items.Where(item => MatchesTitle(item.Title))
+                         .OrderByDescending(item => item.Kind == "decision"))
+            {
+                if (!seen.Add(item.Id)) continue;
+                WorkflowApprovalDetail detail;
+                try { detail = await DetailAsync(item.Id, cancellationToken); }
+                catch (WorkflowApprovalException error) when (error.Status == HttpStatusCode.NotFound) { continue; }
+                if (detail.Kind is "definition" or "decision" &&
+                    detail.Key == $"workflow-app:{detail.Kind}:{card.CardId}:{card.AdmissionId}" &&
+                    (detail.CardUrl == cardUrl || detail.CardUrl?.StartsWith(cardUrl + "/", StringComparison.Ordinal) == true) &&
+                    detail.Revision == detail.CurrentRevision &&
+                    detail.State is "pending" or "answered" && detail.Images.Count > 0) return detail;
+            }
+        }
+        return null;
+
+        bool MatchesTitle(string? title) => title is not null &&
+            (title.Equals(card.Name, StringComparison.OrdinalIgnoreCase) ||
+             title.Equals(subject, StringComparison.OrdinalIgnoreCase) ||
+             ticket.Success && TicketPrefix().Match(title).Groups[1].Value == ticket.Groups[1].Value);
+    }
+
+    private static bool IsTrelloId(string value) => value.Length == 24 && value.All(char.IsAsciiHexDigit);
+
+    [GeneratedRegex(@"^#?([1-9][0-9]{3,8})(?=\s|[-–—:]|$)\s*[-–—:]?\s*", RegexOptions.CultureInvariant)]
+    private static partial Regex TicketPrefix();
 
     public async Task<byte[]> ImageAsync(WorkflowApprovalDetail question, WorkflowApprovalImage image, CancellationToken cancellationToken)
     {

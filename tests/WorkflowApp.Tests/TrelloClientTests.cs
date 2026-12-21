@@ -14,7 +14,8 @@ public sealed class TrelloClientTests
     {
         using var handler = new TrelloHandler((_, _) => Json("""
             [{"id":"card","name":"Tarjeta de prueba","shortLink":"Abc12345","idList":"lane",
-              "idBoard":"board","dateLastActivity":"2026-12-09T20:02:45.479Z"}]
+              "idBoard":"board","dateLastActivity":"2026-12-09T20:02:45.479Z",
+              "desc":"Requerimiento de prueba","labels":[{"id":"label","name":"189-LTS"}]}]
             """));
         using var http = new HttpClient(handler);
         var cards = await Client(http).GetLaneCardsAsync(CancellationToken.None);
@@ -27,7 +28,11 @@ public sealed class TrelloClientTests
         Assert.DoesNotContain("fixture-key", request.Uri.AbsoluteUri, StringComparison.Ordinal);
         Assert.DoesNotContain("fixture-token", request.Uri.AbsoluteUri, StringComparison.Ordinal);
         Assert.Equal("OAuth oauth_consumer_key=\"fixture-key\", oauth_token=\"fixture-token\"", request.Authorization);
-        Assert.Equal("lane", Assert.Single(cards).ListId);
+        var card = Assert.Single(cards);
+        Assert.Equal("lane", card.ListId);
+        Assert.Equal("Requerimiento de prueba", card.Description);
+        Assert.Equal(new TrelloLabel("label", "189-LTS"), Assert.Single(card.Labels!));
+        Assert.Contains("desc,labels", Uri.UnescapeDataString(request.Uri.Query));
     }
 
     [Fact]
