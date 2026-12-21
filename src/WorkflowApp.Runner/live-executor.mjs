@@ -5,6 +5,7 @@ import { openLiveJournal, workerId } from './live-journal.mjs';
 import { withRecoveryLease } from './recovery.mjs';
 import { readXGestionDelivery } from './live-delivery.mjs';
 import { isBlockedQaGuide, isExitedQaGuide, parkBlockedQaGuide, parkExitedQaGuide } from './live-exited-qa-guide.mjs';
+import { isExitedPartialCheckout } from './live-worker.mjs';
 
 const waitFor = (phase, reason, next) => ({ phase, reason, next });
 const importing = 'adopting';
@@ -299,6 +300,23 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
       return true;
     }
 
+    function archiveExitedPartial(job) {
+      if (!worker.archiveExitedPartial || !isExitedPartialCheckout(job) || releases.some(release => release.matches(job)))
+        return false;
+      const stillOwns = current => current && isExitedPartialCheckout(current) &&
+        current.resource === job.resource && current.prepared.pin === job.prepared.pin;
+      begin(job, async () => {
+        const authorize = async () => !boardWarning && !authorityWarning && await verifyAuthority() && stillOwns(journal.get(job.id));
+        let proof;
+        try { proof = await worker.archiveExitedPartial(job, authorize); }
+        catch { return; }
+        const current = journal.get(job.id);
+        if (proof && await authorize() && stillOwns(current)) save(current, { resource: null,
+          receipt: { ...current.receipt, archivedPreparation: proof } });
+      });
+      return true;
+    }
+
     function followBackendEvidence(job, resume) {
       if (followingEvidence.has(job.id)) return;
       function report(state) {
@@ -402,6 +420,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
           if (pending.has(job.id) || starting.has(job.id) || releasing.has(job.id)) continue;
           if (freshScan && !authorityWarning && reconcileClosedDelivery(job)) continue;
           if (freshScan && !authorityWarning && archiveFinishedGuide(job)) continue;
+          if (freshScan && !authorityWarning && archiveExitedPartial(job)) continue;
           const localRepair = localRepairAdoptions.find(adoption => adoption.matches(job));
           if (localRepair) {
             if (freshScan && !authorityWarning && !paused(job)) {

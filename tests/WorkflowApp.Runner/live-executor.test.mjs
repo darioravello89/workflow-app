@@ -141,6 +141,55 @@ test('archiva la guía de un retest ya fuera de Desarrollo y libera el checkout 
   });
 });
 
+test('libera el checkout de un correctivo parcial que salió de Desarrollo sólo después de resguardarlo', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-exited-partial-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const branch = 'release/189-lts';
+  const qaReturnId = 'e'.repeat(24);
+  const previous = { ...card('1', branch), source: 'xgestion', pendingQaCommentId: qaReturnId };
+  const next = { ...card('2', branch), source: 'xgestion' };
+  const checkout = join(stateDir, 'development');
+  const prepared = { cardId: previous.cardId, entryActionId: previous.entryActionId,
+    pendingQaCommentId: qaReturnId, checkout, branch, readOnly: false,
+    repository: 'darioravello89/xgestion2', pin: 'a'.repeat(64), head: 'b'.repeat(40) };
+  const receipt = { pin: prepared.pin, partial: true,
+    files: [{ path: 'test/ImportesTest.java', change: ' M', sha256: 'c'.repeat(64) }] };
+  const journal = openLiveJournal(join(stateDir, 'jobs.sqlite'));
+  journal.observe(scan(previous));
+  journal.transitions(jobKey(previous), { phase: 'blocked', resource: checkout, prepared, receipt }, previous.entryAt);
+  journal.close();
+
+  let archived = false;
+  const launched = [];
+  const proof = { archive: join(stateDir, 'archive'), pin: prepared.pin };
+  await withLiveExecutor({
+    stateDir, routes: { [branch]: { checkout } }, trello: { scan: async () => scan(next) },
+    verifyAuthority: async () => true,
+    worker: {
+      async archiveExitedPartial(job, authorize) {
+        assert.equal(job.id, jobKey(previous));
+        assert.equal(await authorize(), true);
+        return archived ? proof : null;
+      },
+      async prepare({ card }) { launched.push(card.cardId); return { checkout }; },
+      async run() { return result; },
+    },
+    async action({ tick, read }) {
+      await tick();
+      assert.equal(read().find(job => job.id === jobKey(previous)).resource, checkout);
+      assert.deepEqual(launched, []);
+      archived = true;
+      await tick();
+      await tick();
+      const old = read().find(job => job.id === jobKey(previous));
+      assert.equal(old.resource, null);
+      assert.equal(old.phase, 'blocked');
+      assert.deepEqual(old.receipt.archivedPreparation, proof);
+      assert.deepEqual(launched, [next.cardId]);
+    },
+  });
+});
+
 test('un retest bloqueado sólo por evidencia conserva su motivo y libera el checkout si quedó una guía', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-blocked-guide-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));

@@ -511,17 +511,28 @@ function trackableCandidate(files) {
     new Set(files.map(file => file.path)).size === files.length;
 }
 
-async function parkTrackedCheckout({ job, archive, manifestSha256, inspect, git, deliveredCommit, authorize }) {
+export function isExitedPartialCheckout(job) {
+  const { card, prepared, receipt, resource } = job;
+  return job.inLane === false && job.phase === 'blocked' && card.source === 'xgestion' &&
+    card.kind === 'qa-correction' && prepared && allowsPartialCorrection(prepared) &&
+    prepared.cardId === card.cardId && prepared.entryActionId === card.entryActionId &&
+    prepared.branch === card.branch && trelloId.test(prepared.pendingQaCommentId ?? '') &&
+    (card.pendingQaCommentId == null || card.pendingQaCommentId === prepared.pendingQaCommentId) &&
+    isAbsolute(resource ?? '') && isAbsolute(prepared.checkout ?? '') && equalPath(resource, prepared.checkout) &&
+    receipt?.partial === true && receipt.pin === prepared.pin && !receipt.commit && trackableCandidate(receipt.files);
+}
+
+async function parkTrackedCheckout({ job, archive, manifestSha256, inspect, git, deliveredCommit, authorize, exited = false }) {
   const reject = () => { throw new Error('WORKER_PARTIAL_PARK_UNVERIFIED'); };
   const { card, prepared, receipt, resource } = job;
   const { pin, ...identity } = prepared ?? {};
   const files = receipt?.files;
-  const validPhase = deliveredCommit ? !job.inLane && job.phase === 'prepared' :
+  const validPhase = exited ? isExitedPartialCheckout(job) : deliveredCommit ? !job.inLane && job.phase === 'prepared' :
     job.inLane && job.phase === 'blocked' && receipt?.partial === true && prepared && allowsPartialCorrection(prepared);
   if (!validPhase || card.kind !== 'qa-correction' || card.source !== 'xgestion' ||
       !prepared || prepared.readOnly !== false ||
       prepared.cardId !== card.cardId || prepared.entryActionId !== card.entryActionId ||
-      prepared.pendingQaCommentId !== card.pendingQaCommentId || prepared.branch !== card.branch ||
+      (!exited && prepared.pendingQaCommentId !== card.pendingQaCommentId) || prepared.branch !== card.branch ||
       !isAbsolute(resource ?? '') || !equalPath(resource, prepared.checkout) ||
       pin !== sha256(JSON.stringify(identity)) || receipt?.pin !== pin || receipt.commit ||
       !trackableCandidate(files) || !isAbsolute(archive ?? '') || within(resource, archive) ||
@@ -541,7 +552,7 @@ async function parkTrackedCheckout({ job, archive, manifestSha256, inspect, git,
 
   const checkpoint = join(archive, 'park-intent.json');
   const proof = { archive, manifestSha256, patchSha256: manifest.patchSha256, pin, head: prepared.head,
-    cardId: card.cardId, entryActionId: card.entryActionId, qaReturnId: card.pendingQaCommentId,
+    cardId: card.cardId, entryActionId: card.entryActionId, qaReturnId: prepared.pendingQaCommentId,
     ...(deliveredCommit && { deliveredCommit }) };
   const prior = await readJson(checkpoint);
   if (prior && JSON.stringify(prior) !== JSON.stringify(proof)) reject();
@@ -549,10 +560,11 @@ async function parkTrackedCheckout({ job, archive, manifestSha256, inspect, git,
   if (status) {
     const expected = files.map(file => `${file.change} ${file.path}`).sort();
     const changes = status.split('\0').filter(Boolean).sort();
-    if (prior && deliveredCommit ? !changes.every(change => expected.includes(change)) :
+    const interrupted = prior && (deliveredCommit || exited);
+    if (interrupted ? !changes.every(change => expected.includes(change)) :
         JSON.stringify(changes) !== JSON.stringify(expected)) reject();
     const remaining = await worktreeFiles(git, prepared);
-    if (!prior || !deliveredCommit) {
+    if (!interrupted) {
       const result = await inspect({ jobId: prepared.jobId, prepared });
       if (result?.state !== 'applied' || result.result?.phase !== job.phase ||
           JSON.stringify(result.result.receipt) !== JSON.stringify(receipt) ||
@@ -573,22 +585,9 @@ export function parkPartialCheckout({ git = localGit, ...input }) {
   return parkTrackedCheckout({ ...input, git, authorize: async () => true, deliveredCommit: null });
 }
 
-export async function archiveCompletedCheckout({ job, delivery, archive, inspect, git = localGit,
-  authorize = async () => true }) {
-  const { card, prepared, receipt, resource } = job;
-  if (job.inLane || job.phase !== 'prepared' || card.source !== 'xgestion' || card.kind !== 'qa-correction' ||
-      !isAbsolute(resource ?? '') || !isAbsolute(archive ?? '') || within(resource, archive) ||
-      !prepared || !equalPath(resource, prepared.checkout) || receipt?.commit || !trackableCandidate(receipt?.files) ||
-      prepared.repository !== 'darioravello89/xgestion2' || prepared.remote !== 'origin' ||
-      card.cardId !== delivery.cardId || card.entryActionId !== delivery.entryActionId ||
-      card.pendingQaCommentId !== delivery.qaCommentId || card.branch !== delivery.branch ||
-      !await completedBuild(resource, delivery)) return null;
-
-  const ref = 'refs/heads/' + delivery.branch;
-  const [tip, publishedRef] = (await git(resource, ['ls-remote', '--exit-code', prepared.remote, ref])).trim().split('\t');
-  if (!shaPattern.test(tip ?? '') || publishedRef !== ref) return null;
-  await git(resource, ['merge-base', '--is-ancestor', prepared.head, delivery.commit]);
-  await git(resource, ['merge-base', '--is-ancestor', delivery.commit, tip]);
+async function archiveTrackedCheckout({ job, archive, inspect, git, authorize, deliveredCommit, exited }) {
+  const { prepared, receipt, resource } = job;
+  if (!isAbsolute(archive ?? '') || within(resource, archive)) return null;
   const files = receipt.files;
   const manifestPath = join(archive, 'manifest.json');
   if (!await readJson(manifestPath)) {
@@ -617,7 +616,31 @@ export async function archiveCompletedCheckout({ job, delivery, archive, inspect
     await writeJson(manifestPath, { head: prepared.head, branch: prepared.branch, files: captured, patchSha256: sha256(patch) });
   }
   return parkTrackedCheckout({ job, archive, manifestSha256: sha256(await readPrivateRunBytes(manifestPath)),
-    inspect, git, deliveredCommit: delivery.commit, authorize });
+    inspect, git, deliveredCommit, authorize, exited });
+}
+
+export async function archiveCompletedCheckout({ job, delivery, git = localGit,
+  authorize = async () => true, ...input }) {
+  const { card, prepared, receipt, resource } = job;
+  if (job.inLane || job.phase !== 'prepared' || card.source !== 'xgestion' || card.kind !== 'qa-correction' ||
+      !isAbsolute(resource ?? '') || !prepared || !equalPath(resource, prepared.checkout) ||
+      receipt?.commit || !trackableCandidate(receipt?.files) ||
+      prepared.repository !== 'darioravello89/xgestion2' || prepared.remote !== 'origin' ||
+      card.cardId !== delivery.cardId || card.entryActionId !== delivery.entryActionId ||
+      card.pendingQaCommentId !== delivery.qaCommentId || card.branch !== delivery.branch ||
+      !await completedBuild(resource, delivery)) return null;
+
+  const ref = 'refs/heads/' + delivery.branch;
+  const [tip, publishedRef] = (await git(resource, ['ls-remote', '--exit-code', prepared.remote, ref])).trim().split('\t');
+  if (!shaPattern.test(tip ?? '') || publishedRef !== ref) return null;
+  await git(resource, ['merge-base', '--is-ancestor', prepared.head, delivery.commit]);
+  await git(resource, ['merge-base', '--is-ancestor', delivery.commit, tip]);
+  return archiveTrackedCheckout({ ...input, job, git, authorize, deliveredCommit: delivery.commit });
+}
+
+export async function archiveExitedPartialCheckout({ job, git = localGit, ...input }) {
+  if (!isExitedPartialCheckout(job)) return null;
+  return archiveTrackedCheckout({ ...input, job, git, exited: true });
 }
 
 function normalizeBackendContinuation(card, previous, files, response, jobId) {
@@ -1203,6 +1226,11 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
   }
 
   return { prepare, run, inspect, prepareBackendContinuation, runBackendContinuation,
+    async archiveExitedPartial(job, authorize) {
+      const directory = jobPath(job.prepared?.jobId);
+      if (!await verifyDirectory(directory)) return null;
+      return archiveExitedPartialCheckout({ job, archive: join(directory, 'exited-partial-candidate'), inspect, git, authorize });
+    },
     async verifyCompletedDelivery(job, delivery, authorize) {
       if (await verifyCompletedCheckout({ job, delivery, git })) return true;
       const directory = jobPath(job.prepared?.jobId);

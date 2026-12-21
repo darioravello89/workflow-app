@@ -383,6 +383,58 @@ test('parks only the tracked files from a closed partial correction with a recov
   assert.equal(restores, 1);
 });
 
+test('archives an exited partial correction using its sealed QA return when the lane no longer exposes it', async t => {
+  const { route, state, directory } = await fixture(t, 'partial-blocked', { repository: 'darioravello89/xgestion2' });
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const checkoutFile = join(route.checkout, 'fix.java');
+  const archive = join(directory, 'exited-partial');
+  const saved = 'Cambios verificados de la tarjeta';
+  await writeFile(checkoutFile, saved);
+  await writeFile(join(route.checkout, 'other.java'), 'Cambios de otro trabajo');
+  const files = [{ path: 'fix.java', change: ' M', sha256: hash(saved) }];
+  const identity = { ...route, gitCommonDir: route.checkout, head: state.head, upstream: state.upstream,
+    cardId: card.id, entryActionId: card.entryActionId, pendingQaCommentId: card.pendingQaCommentId,
+    jobId: 'correction-attempt', readOnly: false };
+  const prepared = { ...identity, pin: hash(JSON.stringify(identity)) };
+  const job = { inLane: false, phase: 'blocked', resource: route.checkout, prepared,
+    card: { ...card, cardId: card.id, branch: route.branch, source: 'xgestion', pendingQaCommentId: null },
+    receipt: { partial: true, files, pin: prepared.pin, sessionId } };
+  let status = ' M fix.java\0?? other.java\0';
+  let restored = false;
+  const git = async (_checkout, [op, ...args], encoding) => {
+    if (op === 'symbolic-ref') return state.branch;
+    if (op === 'remote') return state.remoteUrl;
+    if (op === 'status') return status;
+    if (op === 'diff') { assert.equal(encoding, 'buffer'); return Buffer.from('Parche verificado'); }
+    if (op === 'apply') { assert.equal(args.at(-1), join(archive, 'candidate.patch')); return ''; }
+    if (op === 'restore') {
+      assert.deepEqual(args, ['--source=HEAD', '--worktree', '--', ':(literal)fix.java']);
+      restored = true;
+      status = '';
+      return '';
+    }
+    if (op === 'rev-parse') {
+      if (args.includes('--show-toplevel') || args.includes('--git-common-dir')) return route.checkout;
+      if (args.includes('--symbolic-full-name')) return 'refs/remotes/origin/' + state.branch;
+      return state.head;
+    }
+    assert.fail(`Operación Git inesperada ${op}`);
+  };
+  const input = { job, archive, git, authorize: async () => true,
+    inspect: async () => ({ state: 'applied', result: { phase: job.phase, receipt: job.receipt } }) };
+  assert.equal(await workers.archiveExitedPartialCheckout({ ...input, job: { ...job, inLane: true } }), null);
+  assert.equal(await workers.archiveExitedPartialCheckout(input), null);
+  assert.equal(restored, false);
+  status = ' M fix.java\0';
+  await assert.rejects(workers.archiveExitedPartialCheckout({ ...input, authorize: async () => false }), /WORKER_PARTIAL_PARK_UNVERIFIED/);
+  assert.equal(restored, false);
+  const proof = await workers.archiveExitedPartialCheckout(input);
+  assert.equal(proof.qaReturnId, prepared.pendingQaCommentId);
+  assert.equal(await readFile(join(archive, 'files', 'fix.java'), 'utf8'), saved);
+  assert.equal(restored, true);
+  assert.deepEqual(await workers.archiveExitedPartialCheckout(input), proof);
+});
+
 test('seals verified QA screenshots for the isolated correction and rechecks their bytes on recovery', async t => {
   const ref = { id: '4'.repeat(24), commentId: card.pendingQaCommentId };
   const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 0]);
