@@ -274,7 +274,7 @@ function verifiedApprovalImages(images) {
   return normalized;
 }
 
-function resultSchema(readOnly, portalDelivery = false, qaDiagnostic = false) {
+function resultSchema(readOnly, portalDelivery = false, qaDiagnostic = false, qaDecision = false) {
   const scenarioStrings = ['id', 'title', 'requirement', 'preconditions', 'data', 'actions', 'expected'];
   const scenario = {
     type: 'object', additionalProperties: false,
@@ -286,7 +286,8 @@ function resultSchema(readOnly, portalDelivery = false, qaDiagnostic = false) {
   return {
     type: 'object', additionalProperties: false,
     properties: {
-      outcome: { type: 'string', enum: [qaDiagnostic ? 'diagnosed' : readOnly ? 'approval_wait' : 'prepared', 'blocked'] },
+      outcome: { type: 'string', enum: [qaDiagnostic ? 'diagnosed' : readOnly ? 'approval_wait' : 'prepared', 'blocked',
+        ...(qaDecision ? ['approval_wait'] : [])] },
       summary: { type: 'string' }, next: { type: 'string' },
       files: { type: 'array', items: { type: 'string' } },
       tests: { type: 'array', items: { type: 'string' } },
@@ -336,9 +337,9 @@ function makePrompt(card, prepared, pdf, qaImages) {
     ...(qaCorrection ? [
       'Workflow App ya verificó Trello, el ingreso, la devolución y el SHA publicado antes de iniciar este proceso. Trabajá con esa evidencia verificada. El proceso está aislado de Trello y de GitHub y no necesita repetir las consultas acreditadas. Si falta un dato indispensable, indicá exactamente cuál y de dónde obtenerlo.',
     ] : []),
-    prepared.readOnly && !prepared.qaDiagnostic
-      ? 'Si hay una decisión material para el usuario, devolvé approval_wait con una opción concreta para aprobar, las alternativas para pedir cambios y qué se verificaría al implementarla. Marcá requiresVisualApproval si cambia una pantalla. Reservá blocked para evidencia indispensable sin la que no se pueda formular una propuesta.'
-      : 'Si falta evidencia indispensable para avanzar o surge una decisión material, devolvé blocked y el próximo paso concreto.',
+    prepared.readOnly && !prepared.qaDiagnostic || allowsQaDecision(prepared)
+      ? 'Si hay una decisión material para el usuario, devolvé approval_wait con una opción concreta para aprobar, las alternativas para pedir cambios y qué se verificaría al implementarla. En dataChanges indicá las tablas y datos que cambiarían o que se mantienen los existentes. Conservá el checkout limpio y devolvé files: []. Marcá requiresVisualApproval si cambia una pantalla. Reservá blocked para evidencia indispensable sin la que no se pueda formular una propuesta.'
+      : 'Si falta evidencia indispensable para avanzar, devolvé blocked y el próximo paso concreto.',
     'Devolvé el resultado ajustado al esquema indicado.',
     ...(!prepared.readOnly ? ['Si el cambio y sus pruebas focales terminaron, devolvé prepared y describí el QA manual como próximo paso. Marcá blocked sólo si falta una condición para finalizar este correctivo. En un correctivo de XGestión con trabajo parcial, indicá primero el requisito pendiente y enumerá exactamente los archivos modificados.'] : []),
     ...(pdf ? ['Usá el PDF local como evidencia privada de sólo lectura. No lo copies al repositorio ni lo envíes a servicios externos. No reproduzcas contenido identificatorio en el resultado.'] : []),
@@ -671,7 +672,7 @@ function normalizeBackendContinuation(card, previous, files, response, jobId) {
     response: { id, at, author, requestId, presence, http, evidence, ticket } };
 }
 
-function confirmedOutcome(output, files, readOnly, qaDiagnostic, allowPartial) {
+function confirmedOutcome(output, files, readOnly, qaDiagnostic, allowPartial, qaDecision) {
   if (!output || !validText(output.summary, 2000) || !validText(output.next, maxDisplayNext) ||
       !Array.isArray(output.files) || output.files.some(path => !validText(path, 512) || /[\u0000-\u001f]/u.test(path)) ||
       !Array.isArray(output.tests) || output.tests.length > 30 || output.tests.some(item => !validText(item, maxDisplayTest)))
@@ -684,16 +685,17 @@ function confirmedOutcome(output, files, readOnly, qaDiagnostic, allowPartial) {
   }
   const matchesFiles = JSON.stringify(files.map(file => file.path)) === JSON.stringify(output.files.slice().sort());
   if (output.outcome === 'blocked' && (readOnly || matchesFiles && (!files.length || allowPartial))) return 'blocked';
-  if (readOnly && output.outcome === 'approval_wait' &&
-      validText(output.flow, 4000) && typeof output.dataChanges === 'string' && output.dataChanges.length <= 4000 &&
+  const approvalFields = qaDecision ? validText(output.flow, 2000) && validText(output.dataChanges, 2000)
+    : validText(output.flow, 4000) && typeof output.dataChanges === 'string' && output.dataChanges.length <= 4000;
+  if ((readOnly || qaDecision && files.length === 0 && output.files.length === 0) && output.outcome === 'approval_wait' && approvalFields &&
       typeof output.requiresVisualApproval === 'boolean') return 'approval_wait';
   if (!readOnly && output.outcome === 'prepared' && files.length > 0 && matchesFiles) return 'prepared';
   throw new Error('El resultado no coincide con los cambios reales del checkout.');
 }
 
 function preparedDisplayNext(output, allowPartial = false) {
-  const partial = allowPartial && output?.outcome === 'blocked' && output.files?.length > 0;
-  if (output?.outcome !== 'prepared' && !partial || typeof output.next !== 'string' ||
+  const blocked = allowPartial && output?.outcome === 'blocked' && Array.isArray(output.files);
+  if (output?.outcome !== 'prepared' && !blocked || typeof output.next !== 'string' ||
       output.next.length <= maxDisplayNext || !validText(output.next, maxPreparedNext)) return output;
   const next = output.next.slice(0, maxDisplayNext - 1).replace(/[\uD800-\uDBFF]$/u, '').trimEnd() + '…';
   return { ...output, next };
@@ -701,6 +703,10 @@ function preparedDisplayNext(output, allowPartial = false) {
 
 function allowsPartialCorrection(prepared) {
   return prepared.repository === 'darioravello89/xgestion2' && !prepared.readOnly && Boolean(prepared.pendingQaCommentId);
+}
+
+function allowsQaDecision(prepared) {
+  return !prepared.readOnly && Boolean(prepared.pendingQaCommentId) && !prepared.approvedDefinition;
 }
 
 function proposalDisplayTests(tests) {
@@ -812,8 +818,11 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
       throw new Error('El cambio quedó fuera del alcance de archivos de esta entrega.');
     if (prepared.readOnly && !prepared.qaDiagnostic && modelResult?.outcome === 'approval_wait')
       modelResult = { ...modelResult, tests: proposalDisplayTests(modelResult.tests) };
-    const phase = confirmedOutcome(modelResult, files, prepared.readOnly, prepared.qaDiagnostic, allowsPartialCorrection(prepared));
-    if (releasedNoChanges && !['blocked', 'diagnosed'].includes(phase))
+    const qaDecision = allowsQaDecision(prepared);
+    const phase = confirmedOutcome(modelResult, files, prepared.readOnly, prepared.qaDiagnostic,
+      allowsPartialCorrection(prepared), qaDecision);
+    if (releasedNoChanges && !['blocked', 'diagnosed'].includes(phase) &&
+        !(phase === 'approval_wait' && (qaDecision || prepared.readOnly && !prepared.qaDiagnostic)))
       throw new Error('El cierre histórico no acredita un intento sin cambios.');
     const receipt = { pin: prepared.pin, sessionId, files, tests: modelResult.tests,
       ...(phase === 'blocked' && files.length > 0 && { partial: true }),
@@ -824,7 +833,7 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
         responseSha256: sha256(JSON.stringify(prepared.backendContinuation.response)),
       } }),
       ...(phase === 'approval_wait' ? { proposal: { flow: modelResult.flow, dataChanges: modelResult.dataChanges,
-        requiresVisualApproval: modelResult.requiresVisualApproval } } : {}) };
+        requiresVisualApproval: modelResult.requiresVisualApproval, ...(qaDecision && { qaDecision: true }) } } : {}) };
     if (phase === 'prepared' && prepared.source === 'portal') {
       const delivery = modelResult.delivery;
       if (!validText(delivery?.qaManual, 20_000) || delivery.qaManual.includes('```') ||
@@ -1185,7 +1194,8 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
         qaImages.push(proof);
       }
       if (qaImages.length) await writeJson(join(directory, 'qa-images.json'), qaImages, true);
-      await writeJson(schema, resultSchema(prepared.readOnly, !prepared.readOnly && prepared.source === 'portal', prepared.qaDiagnostic));
+      await writeJson(schema, resultSchema(prepared.readOnly, !prepared.readOnly && prepared.source === 'portal',
+        prepared.qaDiagnostic, allowsQaDecision(prepared)));
       await verifyExecutionBaseline(prepared);
       const argv = ['exec', '--ignore-user-config', ...isolatedFeatures.flatMap(feature => ['--disable', feature]),
         ...isolatedMcp.flatMap(value => ['-c', value]), '-c', 'approval_policy="never"',

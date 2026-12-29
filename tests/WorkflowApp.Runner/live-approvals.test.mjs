@@ -73,6 +73,21 @@ async function fixture(t, options = {}) {
   return { adapter, calls, remote };
 }
 
+test('publishes a QA business decision as a pending approval without a prototype', async t => {
+  const { adapter, calls, remote } = await fixture(t);
+  const { job } = decision('qa-correction');
+  job.phase = 'approval_wait';
+  job.receipt.proposal = { qaDecision: true, flow: 'Descontar lo ya ajustado por venta.',
+    dataChanges: 'Reutilizar los movimientos registrados.', requiresVisualApproval: false };
+  const response = await adapter.check(job);
+  assert.equal(response.phase, 'approval_pending');
+  const key = `workflow-app:decision:${job.card.cardId}:${job.card.entryActionId}`;
+  assert.equal(response.approval.key, key);
+  assert.equal(remote.get(key).flow, job.receipt.proposal.flow);
+  assert.deepEqual(remote.get(key).images, []);
+  assert.deepEqual(calls.map(call => call.method), ['GET', 'POST', 'GET']);
+});
+
 test('checks both keys, sends one proposal and reconciles a lost reply', async t => {
   const { adapter, calls, remote } = await fixture(t);
   const job = definition();

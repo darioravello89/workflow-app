@@ -30,12 +30,13 @@ function questionFor(job, decision) {
   const { proposal } = receipt ?? {};
   const { pin, ...identity } = prepared ?? {};
   const first = card?.kind === 'first-iteration';
+  const qaDecision = !first && proposal?.qaDecision === true;
   const evidence = first ? card.requirement ?? card.qaEvidence : card?.qaEvidence;
   const preparedFilesSha256 = decision?.preparedFilesSha256;
   const preparedReview = preparedFilesSha256 !== undefined;
   if (!trelloId.test(card?.cardId ?? '') || !trelloId.test(card?.entryActionId ?? '') ||
       !trelloLink.test(card?.shortLink ?? '') ||
-      (!first && (!decision || card.kind !== 'qa-correction' || !trelloId.test(card.pendingQaCommentId ?? '') ||
+      (!first && (!(decision || qaDecision) || card.kind !== 'qa-correction' || !trelloId.test(card.pendingQaCommentId ?? '') ||
         prepared?.pendingQaCommentId !== card.pendingQaCommentId)) ||
       prepared?.readOnly !== first || prepared.cardId !== card.cardId || prepared.entryActionId !== card.entryActionId ||
       typeof card.branch !== 'string' || prepared.branch !== card.branch ||
@@ -55,7 +56,7 @@ function questionFor(job, decision) {
     throw new ApprovalError('Falta un prototipo verificado para publicar la propuesta.',
       'Preparar y adjuntar el prototipo de la revisión.');
 
-  const kind = decision ? 'decision' : 'definition';
+  const kind = decision || qaDecision ? 'decision' : 'definition';
   const images = decision ? decision.images.map(({ name, mimeType, sha256, base64 }) =>
     ({ name: text(name, 'nombre de imagen', 100), mimeType, sha256, base64 })) : [];
   const dataChanges = text((decision ?? proposal).dataChanges, 'cambios de datos', 2000);
@@ -74,7 +75,7 @@ function questionFor(job, decision) {
     images,
   };
   const ticket = String(card.ticket ?? '');
-  const legacy = !decision && /^[1-9][0-9]{0,8}$/.test(ticket)
+  const legacy = kind === 'definition' && /^[1-9][0-9]{0,8}$/.test(ticket)
     ? { ...question, key: `trello:${ticket}:initial-definition` } : null;
   return { question, legacy };
 }

@@ -113,7 +113,7 @@ public partial class App : WpfApplication
         };
         _window = new MainWindow(service, options,
             new WorkflowApprovalClient(_approvalHttp, new WindowsCredential.ApprovalSessionStore()),
-            _statusPublisher, publisherWarning);
+            new WorkflowShutdownClient(local), _statusPublisher, publisherWarning);
         MainWindow = _window;
         _window.Closing += Window_Closing;
         SessionEnding += (_, _) => _exiting = true;

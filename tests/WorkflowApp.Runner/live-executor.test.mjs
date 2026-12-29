@@ -19,6 +19,39 @@ const criticalLabelId = 'a'.repeat(24);
 const pauseLabelId = 'b'.repeat(24);
 const pauseLabel = { id: pauseLabelId, name: 'Pausa Workflow' };
 
+test('muestra la rama elegida pendiente de validación y permite que otra tarjeta avance', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-manual-validation-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const branch = 'release/189-lts';
+  const checkout = join(stateDir, 'development');
+  const pendingValidation = { reason: 'Falta el segundo puesto de QA.', next: 'Probar desde PC9 y el segundo puesto.' };
+  const awaiting = { ...card('1', branch), kind: 'first-iteration', source: 'xgestion', pendingValidation };
+  const independent = { ...card('2', branch), kind: 'first-iteration', source: 'xgestion' };
+  const started = [];
+  let publications = 0;
+
+  await withLiveExecutor({
+    stateDir, routes: { [branch]: { checkout } }, trello: { scan: async () => scan(awaiting, independent) },
+    verifyAuthority: async () => true,
+    releases: [{ matches: job => job.id === jobKey(awaiting), async step() { publications++; return result; } }],
+    worker: { async prepare({ card: selected }) { started.push(selected.cardId); return { checkout }; },
+      async run() { return result; } },
+    async action({ tick, read }) {
+      await tick();
+      await tick();
+      assert.equal(read().find(job => job.id === jobKey(awaiting)).card.branch, branch);
+    },
+  });
+
+  const { cards } = JSON.parse(await readFile(join(stateDir, 'status.json'), 'utf8'));
+  const shown = cards.find(value => value.cardId === awaiting.cardId);
+  assert.equal(shown.phase, 'waiting');
+  assert.equal(shown.reason, pendingValidation.reason);
+  assert.equal(shown.next, pendingValidation.next);
+  assert.deepEqual(started, [independent.cardId]);
+  assert.equal(publications, 0);
+});
+
 test('una entrega cerrada por el operador libera la reserva histórica tras cotejar el checkout', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-completed-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
@@ -260,6 +293,43 @@ test('un ingreso con una entrega en curso conserva su avance mientras otro check
     },
   });
   assert.deepEqual(launched, [independent.cardId]);
+});
+
+test('muestra la espera de un correctivo resguardado aunque antes faltara su plan de entrega', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-parked-progress-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const parked = { ...card('1', 'release/189-lts'), source: 'xgestion' };
+  const path = join(stateDir, 'jobs.sqlite');
+  const journal = openLiveJournal(path);
+  journal.observe(scan(parked));
+  journal.transitions(jobKey(parked), { phase: 'prepared', receipt: { files: [{}] } }, parked.entryAt);
+  journal.close();
+  await withLiveExecutor({ stateDir, routes: {}, verifyAuthority: async () => true,
+    trello: { scan: async () => scan(parked) }, worker: {},
+    async action({ tick }) {
+      await tick();
+      const blocked = JSON.parse(await readFile(join(stateDir, 'status.json'), 'utf8')).cards[0];
+      assert.equal(blocked.phase, 'delivery-blocked');
+      const recovery = openLiveJournal(path);
+      recovery.transitions(jobKey(parked), { phase: 'delivery-checking', resource: null, reason: null,
+        next: 'Esperar el cierre de la publicación previa.', receipt: { parkedCandidate: { patchSha256: 'a'.repeat(64) } } }, parked.entryAt);
+      recovery.close();
+      await tick();
+      const status = JSON.parse(await readFile(join(stateDir, 'status.json'), 'utf8')).cards[0];
+      assert.equal(status.phase, 'delivery-checking');
+      assert.equal(status.reason, null);
+      assert.equal(status.next, 'Esperar el cierre de la publicación previa.');
+
+      const compiling = openLiveJournal(path);
+      compiling.transitions(jobKey(parked), { phase: 'delivery-building', next: 'Generar el FAT JAR compartido.' }, parked.entryAt);
+      compiling.close();
+      await tick();
+      const current = JSON.parse(await readFile(join(stateDir, 'status.json'), 'utf8')).cards[0];
+      assert.equal(current.phase, 'delivery-building');
+      assert.equal(current.reason, null);
+      assert.equal(current.next, 'Generar el FAT JAR compartido.');
+    },
+  });
 });
 
 for (const operation of ['preparación', 'conciliación']) {
@@ -757,6 +827,51 @@ test('holds a prepared visual correctivo for mobile review and delivers its exis
   assert.equal(applications.length, 0);
   await withLiveExecutor({ ...options, action: async ({ tick }) => { await tick(); } });
   assert.deepEqual(applications, [{ pin: 'prepared', files, approval: approved }]);
+});
+
+test('reprepares a stale blocked initial proposal only after verifying its closed read-only receipt', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-stale-proposal-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const checkout = join(stateDir, 'checkout');
+  const first = { ...card('1'), kind: 'first-iteration', requirement: 'Alinear los totales.' };
+  const updated = { ...first, requirement: 'Alinear los totales en ambas monedas.' };
+  const digest = input => createHash('sha256').update(JSON.stringify(input)).digest('hex');
+  const id = jobKey(first);
+  const prepared = { ...first, readOnly: true, pendingQaCommentId: null, checkout,
+    pin: 'original', evidenceSha256: digest(first.requirement) };
+  const receipt = { pin: prepared.pin, files: [], sessionId: 'closed', proposal: { requiresVisualApproval: true } };
+  const journal = openLiveJournal(join(stateDir, 'jobs.sqlite'));
+  journal.observe(scan(first));
+  journal.transitions(id, { phase: 'approval_blocked', attempts: 1, resource: null, prepared, receipt }, first.entryAt);
+  journal.close();
+  let verified = false;
+  let checks = 0;
+  const preparedInputs = [];
+  const tick = () => withLiveExecutor({
+    stateDir, routes: { lts: { checkout } }, trello: { scan: async () => scan(updated) },
+    verifyAuthority: async () => true,
+    worker: {
+      async inspect(input) {
+        assert.equal(input.releasedNoChanges, true);
+        assert.equal(input.prepared.pin, prepared.pin);
+        checks++;
+        return verified ? { state: 'applied', result: { phase: 'approval_wait', receipt } } : { state: 'unknown' };
+      },
+      async prepare({ card }) {
+        preparedInputs.push(card.requirement);
+        return { ...prepared, pin: 'new', evidenceSha256: digest(card.requirement) };
+      },
+      async run() { return { phase: 'approval_wait' }; },
+    },
+    action: async ({ tick }) => { await tick(); },
+  });
+  await tick();
+  assert.equal(checks, 1);
+  assert.deepEqual(preparedInputs, []);
+  verified = true;
+  await tick();
+  await tick();
+  assert.deepEqual(preparedInputs, [updated.requirement]);
 });
 
 test('adopts the exact existing return while dispatching only independent checkouts', async (t) => {

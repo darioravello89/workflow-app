@@ -46,6 +46,12 @@ function hasFreshEvidence(job) {
     (prepared.qaHistorySha256 ?? null) !== (card.kind === 'qa-diagnostic' && card.qaHistory?.length ? digest(card.qaHistory) : null) ||
     (prepared.requirementSha256 && prepared.requirementSha256 !== digest(card.requirement ?? null));
 }
+
+function staleUnsentProposal(job) {
+  return job.phase === 'approval_blocked' && job.resource === null &&
+    job.card.kind === 'first-iteration' && job.prepared?.readOnly === true &&
+    Boolean(job.receipt?.proposal) && hasFreshEvidence(job);
+}
 const ticketNumber = card => /^#?(\d{4,9})\b/.exec(String(card.ticket ?? card.name ?? ''))?.[1];
 const nextCheck = (time, attempts) => new Date(Date.parse(time) + Math.min(300_000, 30_000 * 2 ** Math.min(attempts, 4))).toISOString();
 
@@ -76,7 +82,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
     let authorityWarning = null;
     let ticking = false;
 
-    const paused = job => job?.inLane && hasLabel(job, queuePolicy.pauseLabelId);
+    const paused = job => job?.inLane && (Boolean(job.card.pendingValidation) || hasLabel(job, queuePolicy.pauseLabelId));
     const rank = job => queuePolicy.urgentEntries?.has(job.id) ? 0 :
       hasLabel(job, queuePolicy.criticalLabelId) ? 1 : 2;
     const admittedForDispatch = id => {
@@ -225,6 +231,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
           (resource !== null && (!isAbsolute(resource) || relative(resource, prepared.checkout) !== ''))) return;
       const freshEvidence = hasFreshEvidence(job);
       if (!resource && !freshEvidence) return;
+      const expectedPhase = staleUnsentProposal(job) ? 'approval_wait' : job.phase;
 
       // Only a retained reservation still needs the original checkout to verify closure.
       begin(job, async () => {
@@ -233,9 +240,10 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
           ...(resource === null && { releasedNoChanges: true }) }); }
         catch { return; }
         const confirmed = observed?.result;
-        if (observed?.state !== 'applied' || confirmed?.phase !== job.phase || !noChanges(confirmed.receipt) ||
+        if (observed?.state !== 'applied' || confirmed?.phase !== expectedPhase || !noChanges(confirmed.receipt) ||
             confirmed.receipt.pin !== receipt.pin || confirmed.receipt.sessionId !== receipt.sessionId) return;
         const current = journal.get(job.id);
+        if (expectedPhase === 'approval_wait' && (!current || current.prepared?.pin !== prepared.pin || !staleUnsentProposal(current))) return;
         save(current, { resource: null, ...(admittedForDispatch(job.id) && hasFreshEvidence(current) && {
           ...waitFor('queued', null, 'Retomar el trabajo con la evidencia nueva de Trello.'),
           prepared: null, receipt: null, retryAt: null,
@@ -382,14 +390,20 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
     }
 
     function visibleProgress(job) {
+      const explicitState = backgroundDelivery.has(job.phase) || approvalPhases.has(job.phase);
       const progress = starting.has(job.id) && ['queued', 'waiting', 'retry_wait'].includes(job.phase)
         ? { ...waitFor('queued', null, 'Verificar el worktree y el SHA publicado de esta rama.'), updatedAt: job.updatedAt }
-        : releaseProgress.get(job.id) ?? job;
+        : explicitState ? job : releaseProgress.get(job.id) ?? job;
       if (!paused(job) || ['delivered', 'qa-evidence-requested'].includes(job.phase)) return progress;
       if (pending.has(job.id) || starting.has(job.id) || checkingApprovals.has(job.id) || releasing.has(job.id) || followingEvidence.has(job.id) ||
           ['running', importing].includes(job.phase) || backgroundDelivery.has(progress.phase)) {
         // Packaging and Chrome can keep running after the adapter's current poll returns.
-        return { ...progress, reason: progress.reason ?? 'Pausa solicitada. Se conserva la operación ya iniciada.' };
+        return { ...progress, reason: progress.reason ?? job.card.pendingValidation?.reason ??
+          'Pausa solicitada. Se conserva la operación ya iniciada.' };
+      }
+      if (job.card.pendingValidation) {
+        const { reason, next } = job.card.pendingValidation;
+        return { ...waitFor('waiting', reason, next), responsible: 'QA' };
       }
       const reason = job.resource
         ? 'Pausa explícita de esta tarjeta. Su reserva sigue asignada.'
@@ -455,7 +469,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
               }
             });
           }
-          if (finishedDiagnosis.has(checked.phase) && freshScan && !authorityWarning && !paused(checked))
+          if ((finishedDiagnosis.has(checked.phase) || staleUnsentProposal(checked)) && freshScan && !authorityWarning && !paused(checked))
             reconcileFinishedDiagnosis(checked);
         }
         if (!authorityWarning && freshScan) {

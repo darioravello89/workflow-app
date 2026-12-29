@@ -40,6 +40,8 @@ Para el ensayo con checkpoints ya capturados, usá la misma estructura de direct
 
 El panel de tarjetas distingue **Desarrollo**, **Testing**, **Testing QA**, **Compilando**, **Desplegando**, **En QA**, las esperas y los bloqueos con badges de color. El porcentaje cuenta los pasos acreditados de la iteración, desde el ingreso hasta el pase a QA. La barra no estima el tiempo restante ni el avance interno de una prueba o compilación. El detalle muestra los pasos verificados, quién debe actuar y la duración que acreditan los checkpoints. Si la lectura no permite verificar el avance, el panel deja el porcentaje sin confirmar.
 
+**Apagar la PC al terminar** programa un solo apagado. Workflow espera el cierre de todas las tarjetas de la cola, los pases a QA y las publicaciones pendientes, incluido el instalador LTS. Desmarcá la casilla para cancelar la solicitud. El control está disponible cuando se instala el supervisor local con el ejecutor.
+
 Si todavía no hay una etapa en los checkpoints, Windows muestra el estado reciente de admisión del supervisor para el ingreso exacto de Trello. **En cola** y **Derivación por confirmar** indican que falta asignar o verificar el trabajo. **Ingreso bloqueado** muestra el motivo y quién debe actuar. Una vuelta posterior de la misma tarjeta exige una nueva lectura para ese movimiento.
 
 ## Seguimiento en Codex

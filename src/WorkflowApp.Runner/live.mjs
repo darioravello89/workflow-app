@@ -15,6 +15,7 @@ import { createHeadlessWorker, resolveCodexExecutable } from './live-worker.mjs'
 import { loadBackendEvidenceResumes } from './live-backend-evidence.mjs';
 import { loadLocalRepairAdoptions } from './live-local-repair.mjs';
 import { openLiveRelease } from './live-release.mjs';
+import { readLatestPublishedJars } from './live-delivery.mjs';
 import { releaseAdapters } from './live-release-adapters.mjs';
 import { createLivePortal } from './live-portal.mjs';
 import { createPortalPublisher } from './live-portal-publish.mjs';
@@ -48,9 +49,13 @@ function readQueuePolicy(value) {
 
 async function run() {
   if (process.platform !== 'win32' || flags.size > 1 ||
-      [...flags].some(flag => !['--once', '--verify-configuration'].includes(flag)) || !process.env.SystemRoot)
+      [...flags].some(flag => !['--once', '--verify-configuration', '--published-jars'].includes(flag)) || !process.env.SystemRoot)
     throw new Error('LIVE_UNSUPPORTED_HOST');
   const stateDir = await realpath(join(local, 'live'));
+  if (flags.has('--published-jars')) {
+    console.log(JSON.stringify(await readLatestPublishedJars({ stateDir }), null, 2));
+    return;
+  }
   const configPath = join(stateDir, 'executor.json');
   const config = await json(configPath);
   if (config.schemaVersion !== 1 || config.localPreparation !== true || config.publicationAuthorized !== false)

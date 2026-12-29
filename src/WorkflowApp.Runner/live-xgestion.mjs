@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, rmdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { retryUnpublishedDelivery } from './live-delivery-build-retry.mjs';
 import { openLiveRelease } from './live-release.mjs';
 import { releaseAdapters } from './live-release-adapters.mjs';
 import { applyVerifiedIntegration, loadVerifiedIntegration, verifiedSyncControls } from './live-xgestion-integrate.mjs';
@@ -396,6 +397,7 @@ export function createLiveXGestion({ plan, stateDir, route, powershell, verifyAu
       !field(plan.noveltyTitle, 180) || plan.publishBase && !sha.test(plan.publishBase) ||
       plan.localRepairCommit && (!sha.test(plan.localRepairCommit) || !plan.qaReturnId || plan.candidateReview ||
         plan.dependsOn || plan.publishBase) ||
+      plan.validationRepairCommit !== undefined && (!sha.test(plan.validationRepairCommit ?? '') || !plan.qaReturnId) ||
       !plan.release?.build || !plan.release?.drive ||
       !plan.release?.ftps || !Array.isArray(plan.release?.allowedEffects) ||
       plan.branch.endsWith('-lts') && !plan.release.installer ||
@@ -480,22 +482,32 @@ export function createLiveXGestion({ plan, stateDir, route, powershell, verifyAu
         await seal(join(directory, 'push-verified.json'), pushed);
       }
       if (!sha.test(pushed.commit ?? '') || pushed.pin !== job.prepared.pin) fail('LIVE_XG_COMMIT');
+      const commit = plan.validationRepairCommit ?? pushed.commit;
       if (!release) {
-        const { commit } = pushed;
         const delivery = { ...plan.release, build: { ...plan.release.build, developmentRoot: checkout },
           scope: { ...plan.release.scope, cardId: plan.cardId, entryActionId: plan.entryActionId,
             qaCommentId: plan.qaReturnId, qaListId: plan.qa.qaListId, branch: plan.branch, commit },
           qa: { ...plan.qa, cardId: plan.cardId, entryActionId: plan.entryActionId, qaReturnId: plan.qaReturnId,
             noveltyTitle: plan.noveltyTitle, branch: plan.branch, commit },
         };
+        if (plan.validationRepairCommit) {
+          const parent = (await run(checkout, ['show', '-s', '--format=%P', commit])).trim();
+          const changed = (await run(checkout, ['diff', '--name-only', '-z', pushed.commit, commit])).split('\0').filter(Boolean);
+          const preparedPaths = new Set(reviewedReceipt(job, plan)?.files?.map(file => file.path));
+          if (parent !== pushed.commit || !changed.length ||
+              changed.some(path => path === novelty || !preparedPaths.has(path))) fail('LIVE_XG_REVIEW');
+          await retryUnpublishedDelivery({ stateDir, scope: { ...delivery.scope, commit: pushed.commit }, nextCommit: commit,
+            authorize: async () => await authorize('validation-repair') && await actionsDisabled() &&
+              await remoteHead(checkout, 'refs/heads/' + plan.branch, run) === commit });
+        }
         await mkdir(delivery.directory, { recursive: true, mode: 0o700 });
         const providers = await adapters({ plan: delivery, stateDir, powershell, verifyAuthority });
         const allowed = new Set(delivery.allowedEffects ?? []);
         release = await openDelivery({ stateDir, plan: delivery, adapters: providers, authorize: effect => allowed.has(effect) && authorize(effect) });
       }
       const step = await release.step();
-      return { ...step, preparedCommit: pushed.commit,
-        ...(step.phase === 'delivered' && { xgestionDelivery: { commit: pushed.commit,
+      return { ...step, preparedCommit: commit,
+        ...(step.phase === 'delivered' && { xgestionDelivery: { commit,
           ...(candidateReviewSha256 && { candidateReviewSha256 }) } }) };
     } catch (error) {
       if (error.message === 'LIVE_DELIVERY_SHARED_RESERVATION' || error.code === 'RECOVERY_BUSY')

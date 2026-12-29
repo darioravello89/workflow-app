@@ -257,8 +257,15 @@
                                Text="Esperando primera consulta"/>
                     <TextBlock x:Name="SyncWarning" TextWrapping="Wrap" Foreground="{StaticResource Warning}" FontSize="12"
                                Margin="0,3,0,0" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
+                    <TextBlock x:Name="ShutdownWarning" TextWrapping="Wrap" Foreground="{StaticResource Warning}" FontSize="12"
+                               Margin="0,3,0,0" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite"/>
                 </StackPanel>
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <CheckBox x:Name="ShutdownCheckBox" Content="Apagar la PC al terminar" IsEnabled="False"
+                              Margin="0,0,16,0" VerticalAlignment="Center" Click="ShutdownCheckBox_Click"
+                              AutomationProperties.HelpText="Programa un solo apagado cuando la cola y las publicaciones estén cerradas."
+                              ToolTipService.ShowOnDisabled="True"
+                              ToolTip="Programa un solo apagado cuando la cola y las publicaciones estén cerradas."/>
                     <Button x:Name="ApprovalsButton" Style="{StaticResource Action}"
                             Click="ApprovalsButton_Click" Margin="0,0,8,0" AutomationProperties.Name="Aprobaciones">
                         <StackPanel Orientation="Horizontal">

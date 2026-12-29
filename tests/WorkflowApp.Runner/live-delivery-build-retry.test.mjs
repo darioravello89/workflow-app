@@ -49,6 +49,25 @@ test('retains the failed build and resets only an unpublished attempt for its co
   assert.equal(verified.operations.find(op => op.step === 'jar-seal').attempts, 0);
 });
 
+test('reconciles the same corrected delivery on restart without resetting its active build', async t => {
+  const f = await fixture(t);
+  const result = await retryUnpublishedDelivery(f);
+  const provider = { async observe(step) {
+    return step === 'jar-seal' ? { state: 'absent', safeToRetry: true } : { state: 'unknown' };
+  }, async apply() {} };
+  await advanceLiveDelivery({ stateDir: f.stateDir, scope: result.scope, provider, authorize: async () => true });
+  const build = join(f.stateDir, 'builds', f.scope.cardId, f.scope.entryActionId);
+  await mkdir(build);
+  await writeFile(join(build, 'phase.json'), JSON.stringify({ ...result.scope, phase: 'fat_running' }));
+
+  assert.deepEqual(await retryUnpublishedDelivery(f), result);
+  const observed = await advanceLiveDelivery({ stateDir: f.stateDir, scope: result.scope, provider });
+  assert.equal(observed.operations.find(op => op.step === 'jar-seal').attempts, 1);
+  assert.match(await readFile(join(build, 'phase.json'), 'utf8'), /fat_running/);
+  await assert.rejects(retryUnpublishedDelivery({ ...f, scope: { ...f.scope, commit: 'd'.repeat(40) } }),
+    /LIVE_DELIVERY_RETRY_UNVERIFIED/);
+});
+
 test('refuses to replace sealed bytes, an active build, or a retry without authority', async t => {
   const sealed = await fixture(t, true);
   await assert.rejects(retryUnpublishedDelivery(sealed), /LIVE_DELIVERY_RETRY_UNVERIFIED/);

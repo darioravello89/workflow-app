@@ -1,9 +1,10 @@
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
 import { lstat, mkdir, realpath } from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { withRecoveryLease } from './recovery.mjs';
+import { archivePublishedJar, liveRuntimeDirectory, publishedJarName, readRuntimeReceipt,
+  runtimeReceiptBranches, verifyPublishedJarFile } from './live-runtime-jar.mjs';
 
 const id = /^[a-f0-9]{24}$/;
 const sha1 = /^[a-f0-9]{40}$/;
@@ -12,6 +13,8 @@ const owner = /^[a-z0-9][a-z0-9_-]{1,80}$/;
 const branch = /^release\/\d{3}(?:-lts)?$/;
 const DB_APPLICATION = 0x5741444c;
 const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const jarSteps = ['jar-seal', 'jar-drive', 'jar-ftps'];
+const destinations = { drive: 'jar-drive', ftps: 'jar-ftps' };
 const dependencies = new Map([
   ['jar-seal', []],
   ['jar-drive', ['jar-seal']],
@@ -56,17 +59,18 @@ function bind(db, scope, steps) {
     }
     const key = hash([scope.cardId, scope.entryActionId]);
     const draft = JSON.stringify(scope);
-    const previous = db.prepare('SELECT scope, closed FROM plans WHERE key=?').get(key);
+    const previous = db.prepare('SELECT rowid, scope, closed FROM plans WHERE key=?').get(key);
     if (previous && previous.scope !== draft) throw new Error('LIVE_DELIVERY_SCOPE_CHANGED');
+    let sequence = previous?.rowid;
     if (!previous) {
       const active = db.prepare('SELECT 1 FROM plans WHERE closed=0').get();
       if (active) throw new Error('LIVE_DELIVERY_SHARED_RESERVATION');
-      db.prepare('INSERT INTO plans(key, scope) VALUES (?, ?)').run(key, draft);
+      sequence = db.prepare('INSERT INTO plans(key, scope) VALUES (?, ?)').run(key, draft).lastInsertRowid;
       const save = db.prepare("INSERT INTO effects(plan, step, state) VALUES (?, ?, 'pending')");
       for (const step of steps) save.run(key, step);
     }
     db.exec('COMMIT');
-    return { key, closed: previous?.closed === 1 };
+    return { key, sequence, closed: previous?.closed === 1 };
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
@@ -100,6 +104,83 @@ function stableReceipt(step, receipt) {
     snapshot: receipt.snapshot, buildRoot: receipt.buildRoot,
   };
   return { ...fields, ...(step === 'qa-move' ? { position: receipt.position } : {}) };
+}
+
+function runtimeReceipt(scope, evidence, sequence) {
+  const [jar, drive, ftps] = jarSteps.map(step => evidence.get(step));
+  if (!drive.revision || !ftps.path?.startsWith('/')) throw new Error('LIVE_RUNTIME_JAR_UNVERIFIED');
+  return {
+    schemaVersion: 1, file: publishedJarName(scope.branch), branch: scope.branch,
+    commit: jar.commit, sha256: jar.sha256, sizeBytes: jar.sizeBytes, journalSequence: sequence,
+    delivery: { cardId: scope.cardId, entryActionId: scope.entryActionId },
+    drive: { fileId: drive.destination, revision: drive.revision, url: drive.url, readBackVerified: true },
+    ftps: { path: ftps.path, readBackVerified: true },
+  };
+}
+
+async function publicationRows(stateDir) {
+  const path = join(stateDir, 'deliveries.sqlite');
+  const exists = await lstat(path).catch(error => {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!exists) return new Map();
+  let db;
+  try {
+    db = new DatabaseSync(path, { readOnly: true, timeout: 3000 });
+    if (db.prepare('PRAGMA application_id').get().application_id !== DB_APPLICATION)
+      throw new Error('LIVE_DELIVERY_FOREIGN_DB');
+    const rows = db.prepare(`SELECT p.rowid AS sequence, p.scope, e.step, e.state, e.attempts, e.receipt
+      FROM plans p JOIN effects e ON e.plan=p.key
+      WHERE e.step IN ('jar-seal', 'jar-drive', 'jar-ftps') ORDER BY p.rowid, e.rowid`).all();
+    const plans = new Map();
+    for (const row of rows) {
+      if (!plans.has(row.sequence)) plans.set(row.sequence, { scope: normalize(JSON.parse(row.scope)), rows: new Map() });
+      plans.get(row.sequence).rows.set(row.step, { ...row, receipt: JSON.parse(row.receipt ?? 'null') });
+    }
+    return plans;
+  } finally { db?.close(); }
+}
+
+export async function readLatestPublishedJars({ stateDir, runtimeDirectory = liveRuntimeDirectory(stateDir) }) {
+  const plans = await publicationRows(stateDir);
+  const local = runtimeDirectory ? await runtimeReceiptBranches(runtimeDirectory).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }) : [];
+  const branches = new Set([...local, ...Array.from(plans.values(), plan => plan.scope.branch)]);
+  return Promise.all([...branches].sort().map(async branchName => {
+    const cached = local.includes(branchName) ? await readRuntimeReceipt(runtimeDirectory, branchName).catch(() => null) : null;
+    const receipt = cached?.receipt;
+    const localJar = cached && { path: cached.jarPath, commit: receipt.commit, sha256: receipt.sha256, sizeBytes: receipt.sizeBytes,
+      verified: await verifyPublishedJarFile(cached.jarPath, receipt).catch(() => false) };
+    const exactPlan = localJar?.verified && [...plans].find(([, plan]) =>
+      plan.scope.branch === branchName && plan.scope.cardId === receipt.delivery.cardId &&
+      plan.scope.entryActionId === receipt.delivery.entryActionId && plan.scope.commit === receipt.commit);
+    const cacheSequence = localJar?.verified ? exactPlan?.[0] ?? receipt.journalSequence ?? 0 : 0;
+    const result = { branch: branchName, localJar, drive: { state: 'not-recorded' }, ftps: { state: 'not-recorded' } };
+    for (const [key, step] of Object.entries(destinations)) {
+      if (localJar?.verified) {
+        const { commit, sha256, sizeBytes } = receipt;
+        result[key] = { state: 'verified', commit, sha256, sizeBytes, ...receipt[key] };
+      }
+      for (const [sequence, plan] of plans) {
+        if (sequence <= cacheSequence || plan.scope.branch !== branchName) continue;
+        const artifact = plan.rows.get('jar-seal');
+        const row = plan.rows.get(step);
+        const proof = row?.receipt;
+        if (row?.state === 'verified' && artifact?.state === 'verified' &&
+            verified('jar-seal', artifact.receipt, plan.scope) &&
+            verified(step, proof, plan.scope, new Map([['jar-seal', artifact.receipt]]))) {
+          result[key] = { ...proof, state: 'verified' };
+        } else if (row?.attempts > 0 || row?.receipt) {
+          const lastVerified = result[key].state === 'verified' ? result[key] : result[key].lastVerified;
+          result[key] = { state: 'uncertain', ...(lastVerified && { lastVerified }) };
+        }
+      }
+    }
+    return result;
+  }));
 }
 
 export function readXGestionDelivery(stateDir, card) {
@@ -139,7 +220,7 @@ export function readXGestionDelivery(stateDir, card) {
 
 // A retest of the published bytes needs neither a development checkout nor a new build.
 // Hold the publication lease through the QA handoff so another release cannot replace the JAR.
-export async function withPublishedJar({ stateDir, source }, action) {
+export async function withPublishedJar({ stateDir, source, runtimeDirectory = liveRuntimeDirectory(stateDir) }, action) {
   const reject = () => { throw new Error('LIVE_PUBLISHED_JAR_UNVERIFIED'); };
   if (![source?.cardId, source?.entryActionId].every(value => id.test(value ?? '')) ||
       !branch.test(source.branch ?? '') || !sha1.test(source.commit ?? '') || !sha256.test(source.sha256 ?? '')) reject();
@@ -147,7 +228,7 @@ export async function withPublishedJar({ stateDir, source }, action) {
   return withRecoveryLease(join(root, 'delivery-authority.sqlite'), async () => {
     const db = new DatabaseSync(join(root, 'deliveries.sqlite'), { readOnly: true, timeout: 3000 });
     const key = hash([source.cardId, source.entryActionId]);
-    const steps = ['jar-seal', 'jar-drive', 'jar-ftps', 'qa-comment', 'qa-move'];
+    const steps = [...jarSteps, 'qa-comment', 'qa-move'];
     const evidence = new Map();
     try {
       if (db.prepare('PRAGMA application_id').get().application_id !== DB_APPLICATION) reject();
@@ -171,38 +252,39 @@ export async function withPublishedJar({ stateDir, source }, action) {
     } finally { db.close(); }
 
     const jar = evidence.get('jar-seal');
-    const name = `2.02.${source.branch.slice('release/'.length)}.jar`;
+    const name = publishedJarName(source.branch);
+    const destination = step => ({ ...evidence.get(step), branch: source.branch, downloadVerified: true });
+    const result = path => action({ jar: { ...jar, name, path }, drive: destination('jar-drive'), ftps: destination('jar-ftps') });
+    const cached = runtimeDirectory && await readRuntimeReceipt(runtimeDirectory, source.branch).catch(() => null);
+    if (cached && ['commit', 'sha256', 'sizeBytes'].every(field => cached.receipt[field] === jar[field]) &&
+        ['cardId', 'entryActionId'].every(field => cached.receipt.delivery[field] === source[field]) &&
+        await verifyPublishedJarFile(cached.jarPath, jar).catch(() => false)) return result(cached.jarPath);
+
     const base = join(root, 'builds', source.cardId, source.entryActionId);
     const target = isAbsolute(jar.path ?? '') && relative(base, jar.path);
     if (![name, join('validation-retry', name), join('worktree-retry', name)].includes(target)) reject();
     const path = join(base, target);
-    if (relative(path, await realpath(path)) !== '') reject();
-    const before = await lstat(path);
-    if (!before.isFile() || before.nlink !== 1 || before.size !== jar.sizeBytes) reject();
-    const digest = createHash('sha256');
-    for await (const chunk of createReadStream(path)) digest.update(chunk);
-    const after = await lstat(path);
-    if (digest.digest('hex') !== jar.sha256 || before.mtimeMs !== after.mtimeMs || before.size !== after.size ||
-        before.ino !== after.ino || before.dev !== after.dev) reject();
-    const destination = step => ({ ...evidence.get(step), branch: source.branch, downloadVerified: true });
-    return action({ jar: { ...jar, name }, drive: destination('jar-drive'), ftps: destination('jar-ftps') });
+    if (!await verifyPublishedJarFile(path, jar).catch(() => false)) reject();
+    return result(path);
   });
 }
 
 // A provider reads the exact build/destination before and after an effect.
 // Safe absence is distinct from an earlier intent with no known outcome.
-export async function advanceLiveDelivery({ stateDir, scope: input, provider, authorize = () => false }) {
+export async function advanceLiveDelivery({ stateDir, scope: input, provider, authorize = () => false,
+  runtimeDirectory = liveRuntimeDirectory(stateDir) }) {
   const scope = normalize(input);
   const steps = [...dependencies.keys()].filter(step => scope.branch.endsWith('-lts') || !step.startsWith('installer-'));
   await mkdir(stateDir, { recursive: true, mode: 0o700 });
   return withRecoveryLease(join(stateDir, 'delivery-authority.sqlite'), async () => {
     const db = new DatabaseSync(join(stateDir, 'deliveries.sqlite'), { timeout: 3000 });
     try {
-      const { key, closed } = bind(db, scope, steps);
+      const { key, sequence, closed } = bind(db, scope, steps);
       const rows = db.prepare('SELECT step,state,attempts,receipt,reason FROM effects WHERE plan=? ORDER BY rowid');
       const save = db.prepare('UPDATE effects SET state=?, reason=?, receipt=? WHERE plan=? AND step=?');
       const intent = db.prepare("UPDATE effects SET state='intent', attempts=attempts+1 WHERE plan=? AND step=?");
       const evidence = new Map();
+      let runtimeCopyPending = false;
       const attemptRead = async step => {
         try { return await provider.observe(step, scope, evidence); }
         catch { return { state: 'unknown' }; }
@@ -213,6 +295,12 @@ export async function advanceLiveDelivery({ stateDir, scope: input, provider, au
         for (const row of existing) {
           const step = row.step;
           if (!dependencies.get(step).every(needed => evidence.has(needed))) continue;
+          if (step === 'qa-comment' && runtimeDirectory) {
+            try {
+              await archivePublishedJar({ stateDir, runtimeDirectory, source: evidence.get('jar-seal').path,
+                receipt: runtimeReceipt(scope, evidence, sequence) });
+            } catch { runtimeCopyPending = true; }
+          }
           // The installer resumes from the verified QA handoff. A later QA return
           // or lane reordering cannot cause the earlier delivery to be repeated.
           if (qaComplete && !step.startsWith('installer-') && row.receipt) {
@@ -248,12 +336,13 @@ export async function advanceLiveDelivery({ stateDir, scope: input, provider, au
           remember('verified', null, JSON.stringify(proof));
           evidence.set(step, result.receipt);
         }
-        if (steps.every(step => evidence.has(step)))
+        if (!runtimeCopyPending && steps.every(step => evidence.has(step)))
           db.prepare('UPDATE plans SET closed=1 WHERE key=?').run(key);
       }
       const operations = rows.all(key).map(({ receipt, ...row }) => ({ ...row, verified: row.state === 'verified' }));
-      const complete = operations.every(operation => operation.verified);
-      return { complete, qaVerified: operations.find(operation => operation.step === 'qa-move').verified, operations };
+      const complete = !runtimeCopyPending && operations.every(operation => operation.verified);
+      return { complete, qaVerified: operations.find(operation => operation.step === 'qa-move').verified, operations,
+        ...(runtimeCopyPending && { runtimeCopyPending }) };
     } finally { db.close(); }
   });
 }

@@ -101,7 +101,24 @@ async function readConfig(configPath) {
     }
     routes.set(route.labelId, { branch: route.branch, source: route.source });
   }
-  return { boardId: value.boardId, laneId: value.laneId, qaLanes: new Set(value.qaLaneIds), routes };
+  const selections = value.branchSelections ?? [];
+  if (!Array.isArray(selections) || selections.length > 50)
+    throw new Error('Configuración de selección de ramas de Trello inválida.');
+  const branchSelections = new Map();
+  for (const selection of selections) {
+    const { cardId, entryActionId, branch, pendingValidation } = selection ?? {};
+    const key = `${cardId}:${entryActionId}`;
+    if (![cardId, entryActionId].every(id => matches(id, trelloId)) || branchSelections.has(key) ||
+        !matches(branch, /^release\/\d{3}(?:-lts)?$/) ||
+        (pendingValidation !== undefined && ![pendingValidation?.reason, pendingValidation?.next].every(line =>
+          matches(line, /^[^\u0000-\u001f\u007f]{1,260}$/u) && line.trim()))) {
+      throw new Error('Selección de rama por ingreso de Trello inválida.');
+    }
+    branchSelections.set(key, { branch, source: 'xgestion', ...(pendingValidation && {
+      pendingValidation: { reason: pendingValidation.reason, next: pendingValidation.next },
+    }) });
+  }
+  return { boardId: value.boardId, laneId: value.laneId, qaLanes: new Set(value.qaLaneIds), routes, branchSelections };
 }
 
 export async function trelloAuthorization() {
@@ -236,6 +253,14 @@ function cardData(card, config) {
   const ticket = name.match(/^#?(\d{4,8})(?=\s|[-–—:])/u)?.[1];
   return { cardId: card.id, name, shortLink: card.shortLink, ticket: ticket ? Number(ticket) : null,
     labels, ...route, requirement: evidenceText(card.desc) };
+}
+
+function selectedDesktopRoute(card, entryActionId, config) {
+  if (card.branch || card.source || card.labels.some(label => config.routes.has(label.id))) return null;
+  const chosen = config.branchSelections.get(`${card.cardId}:${entryActionId}`);
+  if (!chosen) return null;
+  const versions = card.labels.map(label => versionRoutes.get(label.name.toLowerCase())).filter(Boolean);
+  return versions.includes(chosen.branch) && new Set(versions).size > 1 ? chosen : null;
 }
 
 function oneList(primary, secondary) {
@@ -562,7 +587,9 @@ export function createTrelloReader({ configPath, fetchImpl = fetch, qaCorrection
         const history = await pages(cursor => read(`/1/cards/${card.cardId}/actions`,
           { filter: actionFilter, fields: 'id,type,date,data,idMemberCreator', member: 'false', memberCreator: 'false', ...cursor }),
         row => actionData(row, card.cardId, card.ticket === 25849));
-        const entry = ingress(history, routing, card);
+        let entry = ingress(history, routing, card);
+        const selected = selectedDesktopRoute(card, entry.entryActionId, config);
+        if (selected) entry = ingress(history, routing, { ...card, ...selected });
         const desktopQaEvents = history.filter(event => event.desktopQa && event.at >= entry.entryAt)
           .map(({ id, at, author, desktopQa }) => ({ id, at, author, ...desktopQa }));
         const backendEvidenceEvents = [], backendEvidenceRequests = [];
@@ -572,7 +599,7 @@ export function createTrelloReader({ configPath, fetchImpl = fetch, qaCorrection
           const collection = kind === 'request' ? backendEvidenceRequests : backendEvidenceEvents;
           collection.push({ id, at, author, ...fields });
         }
-        cards.push({ ...card, ...entry, ...(desktopQaEvents.length && { desktopQaEvents }),
+        cards.push({ ...card, ...selected, ...entry, ...(desktopQaEvents.length && { desktopQaEvents }),
           ...(backendEvidenceRequests.length && { backendEvidenceRequests }),
           ...(backendEvidenceEvents.length && { backendEvidenceEvents }) });
       }

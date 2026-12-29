@@ -138,6 +138,9 @@ export async function createReceiptProvider(directory, adapters = {}) {
 function report(outcome, awaitChrome, build) {
   const state = new Map(outcome.operations.map(op => [op.step, op.verified]));
   if (outcome.complete) return { phase: 'delivered', reason: null, next: 'QA debe verificar la entrega.' };
+  if (outcome.runtimeCopyPending) return { phase: 'delivery-blocked',
+    reason: 'Falta guardar el JAR verificado y su recibo en C:\\XGESTION2.',
+    next: 'Reintentar la copia local con los mismos recibos de Drive y FTPS.' };
   if (outcome.qaVerified) return { phase: 'post-qa-installer', reason: null, next: 'Sellar y verificar el instalador de la misma entrega.' };
   if (!state.get('jar-seal')) {
     if (build?.phase === 'freeze') return { phase: 'delivery-checking', reason: null, updatedAt: build.startedAt,
@@ -154,7 +157,7 @@ function report(outcome, awaitChrome, build) {
   return { phase: 'delivery-publishing', reason: null, next: 'Verificar los destinos y registrar el pase a QA.' };
 }
 
-export async function openLiveRelease({ stateDir, plan, adapters = {}, authorize }) {
+export async function openLiveRelease({ stateDir, plan, adapters = {}, authorize, runtimeDirectory }) {
   const directory = await realpath(resolve(plan.directory));
   const provider = await createReceiptProvider(directory, adapters);
   return {
@@ -162,7 +165,7 @@ export async function openLiveRelease({ stateDir, plan, adapters = {}, authorize
       job.card.branch === plan.scope.branch &&
       job.receipt?.commit === plan.scope.commit,
     async step() {
-      const outcome = await advanceLiveDelivery({ stateDir, scope: plan.scope, provider,
+      const outcome = await advanceLiveDelivery({ stateDir, scope: plan.scope, provider, runtimeDirectory,
         authorize: (effect, scope) => Boolean(adapters[effect]?.apply) && authorize?.(effect, scope) });
       const [build, developmentRelease] = await Promise.all([
         provider.buildProgress(plan.scope), provider.developmentRelease(plan.scope),

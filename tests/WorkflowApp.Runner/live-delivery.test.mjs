@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import * as delivery from '../../src/WorkflowApp.Runner/live-delivery.mjs';
+import { openLiveRelease } from '../../src/WorkflowApp.Runner/live-release.mjs';
 
 const { advanceLiveDelivery } = delivery;
 
@@ -97,6 +98,146 @@ test('a QA retest can reuse a sealed JAR without another checkout or publishing 
   for (const attempt of ['', 'validation-retry', 'worktree-retry']) {
     await t.test(attempt || 'first attempt', checkPublishedJar(attempt));
   }
+});
+
+async function managedPublication(t, { installDirectory = true } = {}) {
+  const root = await mkdtemp(join(tmpdir(), 'workflow-published-jar-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDir = join(root, 'live');
+  const runtimeDirectory = join(root, 'XGestion2');
+  const branch = 'release/189';
+  const name = '2.02.189.jar';
+  const local = join(runtimeDirectory, name);
+  const sidecar = `${local}.publicacion.json`;
+  if (installDirectory) await mkdir(runtimeDirectory);
+
+  async function publication(current, bytes) {
+    const directory = join(stateDir, 'builds', current.cardId, current.entryActionId);
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, name);
+    await writeFile(path, bytes);
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const releaseScope = { ...scope, ...current, branch, targets: { 'jar-drive': 'drive-jar', 'jar-ftps': name } };
+    const proof = {
+      ...releaseScope, commit: current.commit, sha256, sizeBytes: bytes.length,
+      listId: scope.qaListId, commentId: guide.commentId, position: 70,
+    };
+    const calls = [];
+    const state = { ftps: 'verified', offline: false };
+    const adapters = Object.fromEntries(['jar-seal', 'jar-drive', 'jar-ftps', 'qa-comment', 'qa-move'].map(step => [step, {
+      observe() {
+        calls.push(step);
+        assert.equal(state.offline, false, `Unexpected read of ${step}`);
+        if (step === 'jar-ftps' && state.ftps !== 'verified')
+          return { state: state.ftps === 'absent' ? 'absent' : 'unknown' };
+        return { state: 'applied', receipt: { ...proof,
+          ...(step === 'jar-seal' && { path }),
+          ...(step === 'jar-drive' && { destination: 'drive-jar', revision: current.commit, readBackVerified: true }),
+          ...(step === 'jar-ftps' && { destination: name, path: `/${name}`, readBackVerified: true }),
+        } };
+      },
+      apply() { state.ftps = 'uncertain'; },
+    }]));
+    const release = await openLiveRelease({ stateDir, runtimeDirectory, adapters, authorize: () => true,
+      plan: { directory, scope: releaseScope } });
+    return { release, state, calls, path, source: { ...releaseScope, sha256 } };
+  }
+
+  const first = { cardId: scope.cardId, entryActionId: scope.entryActionId, commit: scope.commit };
+  const second = { cardId: '8'.repeat(24), entryActionId: '9'.repeat(24), commit: 'f'.repeat(40) };
+  return { stateDir, runtimeDirectory, local, sidecar, branch, first, second, publication,
+    async latest() {
+      const rows = await delivery.readLatestPublishedJars({ stateDir, runtimeDirectory });
+      return rows.find(row => row.branch === branch);
+    },
+  };
+}
+
+test('archives a managed publication and reuses the verified local copy without a remote lookup', async t => {
+  const f = await managedPublication(t);
+  const old = Buffer.from('previous local JAR');
+  await writeFile(f.local, old);
+  const published = Buffer.from('new published JAR');
+  const build = await f.publication(f.first, published);
+  assert.equal((await build.release.step()).phase, 'delivered');
+  assert.deepEqual(await readFile(f.local), published);
+  const receipt = JSON.parse(await readFile(f.sidecar, 'utf8'));
+  assert.equal(receipt.commit, f.first.commit);
+  assert.equal(receipt.sha256, build.source.sha256);
+  assert.equal(receipt.drive.revision, f.first.commit);
+  assert.equal(receipt.ftps.path, '/2.02.189.jar');
+  const previousSha = createHash('sha256').update(old).digest('hex');
+  assert.deepEqual(await readFile(join(f.stateDir, 'runtime-backups', receipt.file, `${previousSha}.jar`)), old);
+
+  const called = build.calls.slice();
+  build.state.offline = true;
+  const latest = await f.latest();
+  assert.equal(latest.localJar.path, f.local);
+  assert.equal(latest.drive.commit, f.first.commit);
+  assert.equal(latest.ftps.commit, f.first.commit);
+  await rm(build.path);
+  const proof = await delivery.withPublishedJar({ stateDir: f.stateDir, source: build.source,
+    runtimeDirectory: f.runtimeDirectory }, value => value);
+  assert.equal(proof.jar.path, f.local);
+  assert.deepEqual(build.calls, called);
+
+  await writeFile(f.local, Buffer.alloc(published.length));
+  const modified = await f.latest();
+  assert.equal(modified.localJar.verified, false);
+  assert.equal(modified.drive.commit, f.first.commit);
+  assert.equal(modified.ftps.commit, f.first.commit);
+  await assert.rejects(delivery.withPublishedJar({ stateDir: f.stateDir, source: build.source,
+    runtimeDirectory: f.runtimeDirectory }, value => value), /LIVE_PUBLISHED_JAR_UNVERIFIED/);
+});
+
+test('uses a locally verified companion receipt above older journal entries', async t => {
+  const f = await managedPublication(t);
+  const initial = await f.publication(f.first, Buffer.from('previous native release'));
+  await initial.release.step();
+  const receipt = JSON.parse(await readFile(f.sidecar, 'utf8'));
+  const published = Buffer.from('companion publication verified separately');
+  const sha256 = createHash('sha256').update(published).digest('hex');
+  await writeFile(f.local, published);
+  await writeFile(f.sidecar, JSON.stringify({ ...receipt, commit: f.second.commit, sha256, sizeBytes: published.length,
+    delivery: { cardId: f.second.cardId, entryActionId: f.second.entryActionId } }));
+  const latest = await f.latest();
+  assert.equal(latest.drive.commit, f.second.commit);
+  assert.equal(latest.ftps.commit, f.second.commit);
+  assert.equal(latest.localJar.verified, true);
+});
+
+test('reports a newer partial publication per destination and keeps the last copy confirmed in both', async t => {
+  const f = await managedPublication(t);
+  const old = Buffer.from('confirmed on both');
+  const initial = await f.publication(f.first, old);
+  await initial.release.step();
+  const next = await f.publication(f.second, Buffer.from('first verified on Drive'));
+  next.state.ftps = 'absent';
+  assert.notEqual((await next.release.step()).phase, 'delivered');
+  assert.deepEqual(await readFile(f.local), old);
+  const partial = await f.latest();
+  assert.equal(partial.localJar.commit, f.first.commit);
+  assert.equal(partial.drive.commit, f.second.commit);
+  assert.equal(partial.ftps.state, 'uncertain');
+  assert.equal(partial.ftps.lastVerified.commit, f.first.commit);
+  next.state.ftps = 'verified';
+  assert.equal((await next.release.step()).phase, 'delivered');
+  const latest = await f.latest();
+  assert.equal(latest.localJar.commit, f.second.commit);
+  assert.equal(latest.ftps.commit, f.second.commit);
+});
+
+test('retries only the local copy after QA when the final directory becomes available', async t => {
+  const f = await managedPublication(t, { installDirectory: false });
+  const build = await f.publication(f.first, Buffer.from('already verified on both destinations'));
+  const waiting = await build.release.step();
+  assert.equal(waiting.phase, 'delivery-blocked');
+  assert.ok(build.calls.includes('qa-move'));
+  const called = build.calls.slice();
+  build.state.offline = true;
+  await mkdir(f.runtimeDirectory);
+  assert.equal((await build.release.step()).phase, 'delivered');
+  assert.deepEqual(build.calls, called);
 });
 
 const checkPublishedJar = attempt => async t => {

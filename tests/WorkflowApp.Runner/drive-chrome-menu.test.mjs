@@ -31,15 +31,23 @@ function Click-Safe($element, $owner, [switch]$Physical, [switch]$Right) {
 function Find-One($element, $pattern, $type) {
     if ($element -eq $row -and $type -eq 'Button' -and $label -match $pattern) { return 'row-actions' }
     if ($element -eq 'window' -and $type -eq 'MenuItem' -and 'Información del archivo' -match $pattern -and
-        ($alreadyOpen -or $clicks.Count)) { return 'file-information' }
+        ($alreadyOpen -or ($shortcutOpens -and $clicks.Contains('selected-row/Alt+A')) -or
+            $clicks.Contains('row-actions/False/False') -or $clicks.Contains('file-name/True/True'))) {
+        return 'file-information'
+    }
 }
-function Wait-For([scriptblock]$probe, [int]$seconds, [string]$stage) { & $probe }
+function Wait-For([scriptblock]$probe, [int]$seconds, [string]$stage) {
+    $result = & $probe
+    if (!$result) { throw "LIVE_DRIVE_CHROME_$stage" }
+    return $result
+}
 
 $row = @{ Current = @{ IsOffscreen = $false } }
 $windowHandle = 42
 $onTargetFolder = $true
 $alreadyOpen = $false
 $shortcutAvailable = $false
+$shortcutOpens = $true
 $clicks = [System.Collections.Generic.List[string]]::new()
 $result = @(foreach ($label in @('Más acciones (Alt + A)', 'More actions (Alt + A)', 'Propiedad de yo')) {
     $clicks.Clear()
@@ -47,6 +55,10 @@ $result = @(foreach ($label in @('Más acciones (Alt + A)', 'More actions (Alt +
     [pscustomobject]@{ menu = $menu; clicks = @($clicks.ToArray()) }
 })
 $shortcutAvailable = $true
+$clicks.Clear()
+$result += [pscustomobject]@{ menu = (Open-FileMenu); clicks = @($clicks.ToArray()) }
+$shortcutOpens = $false
+$label = 'Más acciones (Alt + A)'
 $clicks.Clear()
 $result += [pscustomobject]@{ menu = (Open-FileMenu); clicks = @($clicks.ToArray()) }
 $alreadyOpen = $true
@@ -60,7 +72,7 @@ catch { if ($_.Exception.Message -ne 'LIVE_DRIVE_CHROME_FILE_MENU' -or $clicks.C
 $result | ConvertTo-Json -Compress
 `;
 
-test('opens the expected Drive row menu by shortcut, actions button or context menu',
+test('falls back to the expected row actions when the Drive shortcut does not open the menu',
   { skip: process.platform !== 'win32' }, () => {
     const result = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand',
       Buffer.from(harness, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true,
@@ -70,6 +82,7 @@ test('opens the expected Drive row menu by shortcut, actions button or context m
       { menu: 'file-information', clicks: ['row-actions/False/False'] },
       { menu: 'file-information', clicks: ['file-name/True/True'] },
       { menu: 'file-information', clicks: ['selected-row/Alt+A'] },
+      { menu: 'file-information', clicks: ['selected-row/Alt+A', 'row-actions/False/False'] },
       { menu: 'file-information', clicks: [] },
     ]);
   });

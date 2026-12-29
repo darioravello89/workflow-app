@@ -319,20 +319,31 @@ function Invoke-RowActionsShortcut($Row) {
 }
 
 function Open-FileMenu {
-    $expandedMenu = Find-One (Chrome-Window) '^(Informaci.n del archivo|File information)(\b|$)' 'MenuItem'
+    $findFileInfo = { Find-One (Chrome-Window) '^(Informaci.n del archivo|File information)(\b|$)' 'MenuItem' }
+    $expandedMenu = & $findFileInfo
     if ($expandedMenu) { return $expandedMenu }
     $row = Find-Row
     if (!$row -or $row.Current.IsOffscreen) { throw 'LIVE_DRIVE_CHROME_FILE_MENU' }
     if (!(Folder-IsCurrent (Chrome-Window))) { throw 'LIVE_DRIVE_CHROME_FILE_MENU' }
-    if (!(Invoke-RowActionsShortcut $row)) {
-        $actions = Find-One $row '^(M.s acciones|More actions)(?:\s*\(Alt\s*\+\s*A\))?$' 'Button'
-        if ($actions) {
-            Click-Safe $actions $windowHandle
-        } else {
-            Click-Safe (File-Cell $row) $windowHandle -Physical -Right
+    if (Invoke-RowActionsShortcut $row) {
+        try { return (Wait-For $findFileInfo 2 'FILE_INFO') }
+        catch {
+            if ($_.Exception.Message -cne 'LIVE_DRIVE_CHROME_FILE_INFO') { throw }
+        }
+        $expandedMenu = & $findFileInfo
+        if ($expandedMenu) { return $expandedMenu }
+        $row = Find-Row
+        if (!$row -or $row.Current.IsOffscreen -or !(Folder-IsCurrent (Chrome-Window))) {
+            throw 'LIVE_DRIVE_CHROME_FILE_MENU'
         }
     }
-    Wait-For { Find-One (Chrome-Window) '^(Informaci.n del archivo|File information)(\b|$)' 'MenuItem' } 5 'FILE_INFO'
+    $actions = Find-One $row '^(M.s acciones|More actions)(?:\s*\(Alt\s*\+\s*A\))?$' 'Button'
+    if ($actions) {
+        Click-Safe $actions $windowHandle
+    } else {
+        Click-Safe (File-Cell $row) $windowHandle -Physical -Right
+    }
+    Wait-For $findFileInfo 5 'FILE_INFO'
 }
 
 try {

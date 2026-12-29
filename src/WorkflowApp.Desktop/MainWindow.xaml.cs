@@ -1,6 +1,9 @@
 using System.Diagnostics;
+using System.ComponentModel;
 using System.Globalization;
+using System.IO;
 using System.Net.Http;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Automation;
@@ -22,6 +25,7 @@ public partial class MainWindow : Window
     private readonly ObservationService _observer;
     private readonly PilotOptions _options;
     private readonly WorkflowApprovalClient _approvals;
+    private readonly WorkflowShutdownClient _shutdown;
     private readonly WorkflowStatusPublisher? _statusPublisher;
     private readonly string? _publisherSetupWarning;
     private readonly CancellationTokenSource _lifetime = new();
@@ -33,6 +37,8 @@ public partial class MainWindow : Window
     private bool _refreshFailed;
     private bool _approvalWindowOpen;
     private bool _readingApprovalBadge;
+    private bool _checkingShutdown;
+    private WorkflowShutdownState _shutdownState;
     private Task? _approvalRead;
     private CardObservation? _replayedCard;
     private CardObservation? _displayedCard;
@@ -41,11 +47,12 @@ public partial class MainWindow : Window
     internal event Action<int?, string>? ApprovalBadgeChanged;
 
     public MainWindow(ObservationService observer, PilotOptions options, WorkflowApprovalClient approvals,
-        WorkflowStatusPublisher? statusPublisher = null, string? publisherSetupWarning = null)
+        WorkflowShutdownClient shutdown, WorkflowStatusPublisher? statusPublisher = null, string? publisherSetupWarning = null)
     {
         _observer = observer;
         _options = options;
         _approvals = approvals;
+        _shutdown = shutdown;
         _statusPublisher = statusPublisher;
         _publisherSetupWarning = publisherSetupWarning;
         _pollTimer = new DispatcherTimer(DispatcherPriority.Background)
@@ -117,7 +124,47 @@ public partial class MainWindow : Window
         }
     }
 
-    internal Task RefreshAsync() => Task.WhenAll(RefreshCardsAsync(), RefreshApprovalBadgeAsync());
+    internal Task RefreshAsync() => Task.WhenAll(RefreshCardsAsync(), RefreshApprovalBadgeAsync(), RefreshShutdownAsync());
+
+    private async void ShutdownCheckBox_Click(object sender, RoutedEventArgs e) =>
+        await RefreshShutdownAsync(ShutdownCheckBox.IsChecked == true);
+
+    private async Task RefreshShutdownAsync(bool? arm = null)
+    {
+        if (_closed || _checkingShutdown) return;
+        _checkingShutdown = true;
+        ShutdownCheckBox.IsEnabled = false;
+        try
+        {
+            _shutdownState = arm is bool requested
+                ? await _shutdown.SetArmedAsync(requested, _lifetime.Token)
+                : await _shutdown.ReadAsync(_lifetime.Token);
+            if (!_closed) ShutdownWarning.Visibility = Visibility.Collapsed;
+        }
+        catch (Exception error) when (error is IOException or Win32Exception or JsonException or OperationCanceledException)
+        {
+            if (_closed) return;
+            ShutdownWarning.Text = arm switch
+            {
+                true => "No se pudo confirmar la programación del apagado.",
+                false => "No se pudo confirmar la cancelación del apagado.",
+                _ => "No se pudo consultar el estado del apagado.",
+            };
+            ShutdownWarning.Visibility = Visibility.Visible;
+        }
+        finally
+        {
+            _checkingShutdown = false;
+            if (!_closed)
+            {
+                ShutdownCheckBox.IsChecked = _shutdownState == WorkflowShutdownState.Armed;
+                ShutdownCheckBox.IsEnabled = _shutdownState != WorkflowShutdownState.Unavailable;
+                ShutdownCheckBox.ToolTip = _shutdownState == WorkflowShutdownState.Unavailable
+                    ? "El supervisor de apagado local no está disponible."
+                    : "Programa un solo apagado cuando la cola y las publicaciones estén cerradas.";
+            }
+        }
+    }
 
     private Task RefreshApprovalBadgeAsync()
     {

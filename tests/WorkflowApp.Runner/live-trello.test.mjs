@@ -217,6 +217,45 @@ test('pages a particular card backward and accepts explicit label routing while 
   assert.equal(unknown.entryActionId, null);
 });
 
+test('selects an ambiguous desktop version only for the configured Trello ingress', async t => {
+  const selected = id(10), other = id(11), explicit = id(12);
+  const versions = [{ id: id(111), name: '189-LTS' }, { id: id(112), name: 'v189' }];
+  const pendingValidation = { reason: 'Falta el segundo puesto de QA.', next: 'Probar desde PC9 y el segundo puesto.' };
+  let ingressDate = 30;
+  const reader = await mockReader(t, url => {
+    if (url.pathname.includes('/lists/')) return json([
+      card(selected, { labels: versions }),
+      card(other, { labels: versions }),
+      card(explicit, { labels: [...versions, { id: id(321), name: 'XPORTAL' }] }),
+    ]);
+    const cardId = url.pathname.split('/')[3];
+    return json([create(cardId, 20, id(4), 20), move(cardId, ingressDate, id(4), lane, ingressDate)]);
+  }, {
+    routes: [{ labelId: id(321), branch: 'master', source: 'portal' }],
+    branchSelections: [
+      { cardId: selected, entryActionId: id(30), branch: 'release/189-lts', pendingValidation },
+      { cardId: other, entryActionId: id(30), branch: 'release/190', pendingValidation },
+      { cardId: explicit, entryActionId: id(30), branch: 'release/189-lts', pendingValidation },
+    ],
+  });
+
+  const [selectedCard, unrelatedCard, portalCard] = (await reader.scan()).cards;
+  assert.equal(selectedCard.branch, 'release/189-lts');
+  assert.equal(selectedCard.source, 'xgestion');
+  assert.deepEqual(selectedCard.labels, versions);
+  assert.deepEqual(selectedCard.pendingValidation, pendingValidation);
+  assert.equal(unrelatedCard.branch, null);
+  assert.equal(unrelatedCard.pendingValidation, undefined);
+  assert.equal(portalCard.branch, 'master');
+  assert.equal(portalCard.pendingValidation, undefined);
+
+  ingressDate = 31;
+  const [readmitted] = (await reader.scan()).cards;
+  assert.equal(readmitted.entryActionId, id(31));
+  assert.equal(readmitted.branch, null);
+  assert.equal(readmitted.pendingValidation, undefined);
+});
+
 test('does not emit an empty or partial snapshot on HTTP failure or changed scope', async t => {
   const cardId = id(10);
   let fail = null;

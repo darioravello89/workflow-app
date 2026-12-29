@@ -20,8 +20,8 @@ $readyPath = Join-Path $package 'restart-pending.json'
 $receiptPath = Join-Path $package 'activation.json'
 $statusPath = Join-Path $package 'status.json'
 $configPath = Join-Path $live 'executor.json'
-$allowlist = @('live.mjs', 'live-trello.mjs', 'live-worker.mjs', 'live-executor.mjs', 'live-qa-pdf.mjs',
-    'live-xgestion.mjs', 'live-xgestion-integrate.mjs', 'backend-pdf-replay.cjs', 'live-backend.mjs', 'live-qa.mjs')
+$allowlist = @('live.mjs', 'live-trello.mjs', 'live-worker.mjs', 'live-executor.mjs', 'live-approvals.mjs', 'live-qa-pdf.mjs',
+    'live-xgestion.mjs', 'live-xgestion-integrate.mjs', 'backend-pdf-replay.cjs', 'live-backend.mjs', 'live-qa.mjs', 'Invoke-DriveChrome.ps1')
 
 function Assert-PrivatePath([string] $Path, [ValidateSet('Leaf', 'Container')][string] $Type, [switch] $Optional) {
     if (!(Test-Path -LiteralPath $Path)) {

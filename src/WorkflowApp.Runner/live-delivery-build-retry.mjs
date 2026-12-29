@@ -8,6 +8,8 @@ const id = /^[a-f0-9]{24}$/;
 const sha = /^[a-f0-9]{40}$/;
 const attempts = ['', 'validation-retry', 'worktree-retry'];
 const invalid = () => new Error('LIVE_DELIVERY_RETRY_UNVERIFIED');
+const sameAdmission = (left, right) => ['cardId', 'entryActionId', 'branch', 'owner', 'qaCommentId']
+  .every(key => left?.[key] === right[key]);
 
 async function json(path) {
   try { return JSON.parse(await readFile(path, 'utf8')); }
@@ -67,9 +69,15 @@ export async function retryUnpublishedDelivery({ stateDir, scope, nextCommit, au
       if (db.prepare('PRAGMA application_id').get().application_id !== 0x5741444c) throw invalid();
       const current = db.prepare('SELECT scope,closed FROM plans WHERE key=?').get(key);
       const previous = current && JSON.parse(current.scope);
-      if (current?.closed !== 0 || previous.commit !== scope.commit ||
-          !['cardId', 'entryActionId', 'branch', 'owner', 'qaCommentId'].every(key => previous[key] === scope[key]) ||
-          !await authorize(previous, nextCommit)) throw invalid();
+      if (!previous || !sameAdmission(previous, scope)) throw invalid();
+      if (previous.commit === nextCommit) {
+        const archive = join(root, 'builds', scope.cardId, scope.entryActionId + '.failed-' + scope.commit);
+        const receipt = await json(join(archive, 'superseded-delivery.json'));
+        if (!receipt?.scope || JSON.stringify({ ...receipt.scope, commit: nextCommit }) !== JSON.stringify(previous) ||
+            receipt.scope.commit !== scope.commit || relative(await directory(archive) ?? root, archive)) throw invalid();
+        return { scope: previous, archive };
+      }
+      if (current.closed !== 0 || previous.commit !== scope.commit || !await authorize(previous, nextCommit)) throw invalid();
       db.exec('PRAGMA synchronous=FULL; BEGIN IMMEDIATE;');
       transaction = true;
       const rows = db.prepare('SELECT step,state,attempts,receipt,reason FROM effects WHERE plan=? ORDER BY rowid').all(key);

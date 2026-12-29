@@ -162,12 +162,12 @@ async function fixture(t, behavior = 'success', { loadQaPdf, loadQaImage, loadGi
   const execute = (command, argv, options) => {
     const invocation = { command, argv, options };
     commands.push(invocation);
-    const proposal = behavior === 'proposal' || behavior === 'proposal-with-references';
+    const proposal = behavior === 'proposal' || behavior === 'proposal-with-references' || behavior === 'proposal-with-changes';
     const keepsWip = behavior === 'diagnosed-with-wip' || behavior === 'tamper-during-diagnosis';
     const diagnosed = behavior === 'diagnosed' || keepsWip;
     const blocked = behavior === 'no-change-blocked';
     const references = behavior === 'proposal-with-references' || behavior === 'blocked-with-references';
-    const changed = !proposal && !references && !diagnosed && !blocked;
+    const changed = behavior === 'proposal-with-changes' || !proposal && !references && !diagnosed && !blocked;
     if (behavior !== 'delayed' && !keepsWip) state.status = changed ? `?? ${changedFile}\0` : '';
     const output = argv[argv.indexOf('--output-last-message') + 1];
     const script = `
@@ -185,7 +185,7 @@ async function fixture(t, behavior = 'success', { loadQaPdf, loadQaImage, loadGi
             outcome:${JSON.stringify(proposal ? 'approval_wait' : references || blocked || behavior === 'partial-blocked' ? 'blocked' : diagnosed ? 'diagnosed' : 'prepared')},
             summary:'Resultado local.', next:${JSON.stringify(outputNext)},
             files:${JSON.stringify(references ? ['src/manual.md'] : changed ? [changedFile] : [])},
-            tests:${JSON.stringify(outputTests)}, flow:'Revisar el caso',dataChanges:'',
+            tests:${JSON.stringify(outputTests)}, flow:'Revisar el caso',dataChanges:'Se conservan las tablas existentes.',
             requiresVisualApproval:${JSON.stringify(requiresVisualApproval)}
           }));
           console.log(JSON.stringify({type:'turn.completed'}));
@@ -295,6 +295,24 @@ test('dispatch preparation protects divergent and dirty XGestión checkouts', as
   state.dirtyAfterFetch = true;
   await assert.rejects(worker.prepare(args), {code: 'WORKER_CHECKOUT_DIRTY'});
   assert.ok(!gitCommands.some(([op]) => op === 'merge'));
+});
+
+test('keeps a completed blocked QA attempt with a long guide and a clean checkout', async t => {
+  const reason = 'Falta validar el puesto de la cuenta de integración.';
+  const { worker, route, jobId, directory } = await fixture(t, 'no-change-blocked', {
+    repository: 'darioravello89/xgestion2', outputNext: reason + ' Evidencia y pasos de QA.'.repeat(90),
+  });
+  const input = { ...card, source: 'xgestion' };
+  const prepared = await worker.prepare({ card: input, route, jobId });
+  const result = await worker.run({ card: input, route, jobId, prepared });
+  assert.equal(result.phase, 'blocked');
+  assert.ok(result.next.startsWith(reason));
+  assert.ok(result.next.length <= 2000);
+  assert.deepEqual(result.receipt.files, []);
+  assert.equal((await worker.inspect({ jobId, prepared })).state, 'applied');
+  const attempt = join(directory, createHash('sha256').update(jobId).digest('hex'));
+  const raw = JSON.parse(await readFile(join(attempt, 'agent-result.json'), 'utf8'));
+  assert.ok(raw.next.length > 2000);
 });
 
 test('seals a partial QA correction and its blocker without treating it as deliverable', async t => {
@@ -718,6 +736,50 @@ test('first iteration produces only a private proposal from a read-only process'
   assert.match(commands[0].prompt, /Si hay una decisión material para el usuario, devolvé approval_wait/);
   assert.doesNotMatch(commands[0].prompt, /o surge una decisión material, devolvé blocked/);
   assert.equal((await worker.inspect({ jobId, prepared })).state, 'applied');
+});
+
+test('a QA correction can request a business decision before changing files', async t => {
+  for (const [source, repository] of [['xgestion', 'darioravello89/xgestion2'], ['portal', 'darioravello89/xportal']]) {
+    await t.test(source, async subtest => {
+      const { worker, route, jobId, commands } = await fixture(subtest, 'proposal', { repository });
+      const correction = { ...card, source };
+      const prepared = await worker.prepare({ card: correction, route, jobId });
+      const result = await worker.run({ card: correction, route, jobId, prepared });
+      assert.equal(result.phase, 'approval_wait');
+      assert.deepEqual(result.receipt.files, []);
+      assert.equal(result.receipt.proposal.qaDecision, true);
+      assert.match(commands[0].prompt, /devolvé approval_wait/);
+      assert.deepEqual(await worker.inspect({ jobId, prepared, releasedNoChanges: true }), { state: 'applied', result });
+    });
+  }
+});
+
+test('does not release a QA checkout if the worker asks for approval after editing it', async t => {
+  const { worker, route, jobId } = await fixture(t, 'proposal-with-changes', { repository: 'darioravello89/xgestion2' });
+  const prepared = await worker.prepare({ card, route, jobId });
+  const result = await worker.run({ card, route, jobId, prepared });
+  assert.equal(result.phase, 'blocked');
+  assert.equal(result.receipt?.proposal, undefined);
+  assert.equal(await readFile(join(route.checkout, 'fix.txt'), 'utf8'), 'Qa fix');
+});
+
+test('reconciles a sealed read-only proposal after its released checkout has advanced', async t => {
+  const { worker, state, route, jobId, commands } = await fixture(t, 'proposal');
+  const first = { ...card, kind: 'first-iteration', pendingQaCommentId: undefined };
+  const prepared = await worker.prepare({ card: first, route, jobId });
+  const result = await worker.run({ card: first, route, jobId, prepared });
+  assert.equal(result.phase, 'approval_wait');
+  assert.deepEqual(result.receipt.files, []);
+
+  state.head = state.upstream = 'c'.repeat(40);
+  state.status = ' M next-job.txt\0';
+  assert.equal((await worker.inspect({ jobId, prepared })).state, 'unknown');
+  assert.deepEqual(await worker.inspect({ jobId, prepared, releasedNoChanges: true }), { state: 'applied', result });
+
+  const output = commands[0].argv[commands[0].argv.indexOf('--output-last-message') + 1];
+  await writeFile(join(output, '..', 'receipt.json'), JSON.stringify({ ...result, next: 'Recibo alterado.' }));
+  assert.equal((await worker.inspect({ jobId, prepared, releasedNoChanges: true })).state, 'unknown');
+  assert.equal(commands.length, 1);
 });
 
 const firstIteration = { ...card, kind: 'first-iteration', pendingQaCommentId: undefined };
