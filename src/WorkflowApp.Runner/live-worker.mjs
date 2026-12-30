@@ -274,7 +274,11 @@ function verifiedApprovalImages(images) {
   return normalized;
 }
 
-function resultSchema(readOnly, portalDelivery = false, qaDiagnostic = false, qaDecision = false) {
+function requiresDelivery(prepared) {
+  return !prepared.readOnly && (prepared.source === 'portal' || prepared.repository === 'darioravello89/xgestion2');
+}
+
+function resultSchema(readOnly, includeDelivery = false, qaDiagnostic = false, qaDecision = false) {
   const scenarioStrings = ['id', 'title', 'requirement', 'preconditions', 'data', 'actions', 'expected'];
   const scenario = {
     type: 'object', additionalProperties: false,
@@ -292,7 +296,7 @@ function resultSchema(readOnly, portalDelivery = false, qaDiagnostic = false, qa
       files: { type: 'array', items: { type: 'string' } },
       tests: { type: 'array', items: { type: 'string' } },
       flow: { type: 'string' }, dataChanges: { type: 'string' }, requiresVisualApproval: { type: 'boolean' },
-      ...(portalDelivery && { delivery: {
+      ...(includeDelivery && { delivery: {
         type: 'object', additionalProperties: false,
         properties: { qaManual: { type: 'string' }, qaBaseline: { anyOf: [{ type: 'null' }, {
           type: 'object', additionalProperties: false,
@@ -303,7 +307,7 @@ function resultSchema(readOnly, portalDelivery = false, qaDiagnostic = false, qa
       } }),
     },
     required: ['outcome', 'summary', 'next', 'files', 'tests', 'flow', 'dataChanges', 'requiresVisualApproval',
-      ...(portalDelivery ? ['delivery'] : [])],
+      ...(includeDelivery ? ['delivery'] : [])],
   };
 }
 
@@ -346,6 +350,12 @@ function makePrompt(card, prepared, pdf, qaImages) {
     ...(qaImages.length ? ['Las capturas adjuntas están ordenadas como en qaImages. Para un GIF, cada muestra corresponde a un fotograma de gifFrames, en orden, con tiempo de inicio atMs. Usalas como evidencia de sólo lectura. No copies las imágenes ni datos identificatorios al repositorio o al resultado.'] : []),
     ...(prepared.plannedNoveltyTitle ? ['Registrá la novedad con el título literal indicado en plannedNoveltyTitle en src/META-INF/xsoft/novedades.json. Conservá las entradas existentes. Si se indicó plannedNoveltyAfter, insertá la entrada inmediatamente después del título indicado.'] : []),
     ...(prepared.plannedFiles ? ['Limitá los cambios a plannedFiles. Si el correctivo requiere modificar otro archivo, devolvé blocked con el motivo concreto.'] : []),
+    ...(requiresDelivery(prepared) && prepared.source !== 'portal' ? [
+      'Para prepared, registrá en src/META-INF/xsoft/novedades.json una novedad con referencia igual al número del ticket, título breve y detalle. En delivery.qaManual escribí la guía completa en español, sin cercos, con pasos, resultados esperados, evidencia, IDs E2E y brechas. En Novedades para verificar incluí el título literal y acceso. El ejecutor agrega el JAR, SHA y rama verificados.',
+      qaCorrection ? 'En delivery.qaBaseline devolvé null. Conservá la matriz de QA vigente y los casos aprobados.'
+        : 'En delivery.qaBaseline incluí puntos Fibonacci, horas decimales con hasta dos decimales y casos E1.1, E1.2 agrupados en E1. El total suma preparación y casos, contando evidencia una vez.',
+      'Si no se completa la preparación, devolvé qaManual vacío y qaBaseline null.',
+    ] : []),
     ...(prepared.source === 'portal' && !prepared.readOnly ? [
       'Incluí la novedad del cambio en application/data/novedades.json. En delivery.qaManual escribí la guía en español, sin cercos Markdown, con pasos, resultados esperados y el título literal bajo Novedades para verificar. Workflow App agrega los datos verificados del despliegue. Distinguí los escenarios E2E ejecutados de los sugeridos.',
       qaCorrection ? 'En delivery.qaBaseline prepará una matriz prospectiva sólo de los casos abiertos del retest con evidencia. Conservá los códigos de QA y separá estimación de horas históricas. Contá preparación y evidencia una vez; si el informe no permite definir un resultado observable, devolvé null. Workflow App sólo usará esta matriz si verifica que falta la base administrada.'
@@ -841,6 +851,10 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
         throw new Error('La preparación de XPortal no acredita una guía del alcance de QA.');
       receipt.portal = { qaManual: delivery.qaManual, qaBaseline: delivery.qaBaseline };
     }
+    if (phase === 'prepared' && prepared.repository === 'darioravello89/xgestion2' && modelResult.delivery) {
+      const { qaManual, qaBaseline } = modelResult.delivery;
+      receipt.xgestion = { qaManual, qaBaseline };
+    }
     return { phase, reason: modelResult.summary, next: modelResult.next, receipt };
   }
 
@@ -1194,7 +1208,7 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
         qaImages.push(proof);
       }
       if (qaImages.length) await writeJson(join(directory, 'qa-images.json'), qaImages, true);
-      await writeJson(schema, resultSchema(prepared.readOnly, !prepared.readOnly && prepared.source === 'portal',
+      await writeJson(schema, resultSchema(prepared.readOnly, requiresDelivery(prepared),
         prepared.qaDiagnostic, allowsQaDecision(prepared)));
       await verifyExecutionBaseline(prepared);
       const argv = ['exec', '--ignore-user-config', ...isolatedFeatures.flatMap(feature => ['--disable', feature]),

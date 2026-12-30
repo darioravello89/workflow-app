@@ -20,6 +20,7 @@ import { releaseAdapters } from './live-release-adapters.mjs';
 import { createLivePortal } from './live-portal.mjs';
 import { createPortalPublisher } from './live-portal-publish.mjs';
 import { createLiveXGestion, createXGestionPlanRefresher } from './live-xgestion.mjs';
+import { createPlanFallback, matchesPlanEvidence } from './live-xgestion-plan.mjs';
 import { createBackendPdfRecovery, createLiveBackend, readBackendPlan } from './live-backend.mjs';
 import { createBackendQaSteps } from './live-backend-qa.mjs';
 import { createManagedQaProvider, createQaEvidenceRequest } from './live-qa.mjs';
@@ -149,7 +150,7 @@ async function run() {
     const plan = await readBackendPlan(stateDir, 'qa-evidence-plans', name);
     releases.push(createQaEvidenceRequest({ stateDir, plan, verifyAuthority, provider: createManagedQaProvider() }));
   }
-  const refreshXGestionPlans = createXGestionPlanRefresher({ stateDir,
+  const planOptions = { stateDir,
     prepare(plan) {
       if (!isAbsolute(config.xgestionGithub ?? '')) throw new Error('LIVE_XG_SCOPE');
       const release = createLiveXGestion({ plan, stateDir, route: routes[plan.branch], powershell, verifyAuthority,
@@ -162,8 +163,9 @@ async function run() {
           const scan = await trello.scan().catch(() => null);
           if (scan?.boardId !== release.qa.boardId || scan?.laneId !== release.qa.sourceListId) return false;
           const card = scan.cards.find(card => card.cardId === release.cardId && card.entryActionId === release.entryActionId);
-          return card?.source === 'xgestion' && card.branch === release.branch &&
-            (card.pendingQaCommentId === release.qaReturnId || stage === 'qa-move' && card.pendingQaCommentId === null) &&
+          return card?.source === 'xgestion' && card.branch === release.branch && !card.pendingValidation &&
+            !card.labels?.some(label => label.id && label.id === queuePolicy?.pauseLabelId) &&
+            matchesPlanEvidence(release, job.prepared, card, stage) &&
             (stage === 'qa-move' || (card.requirement === job.card.requirement && card.qaEvidence === job.card.qaEvidence &&
               JSON.stringify(card.qaImageAttachments ?? []) === JSON.stringify(job.card.qaImageAttachments ?? [])));
         },
@@ -181,8 +183,13 @@ async function run() {
         releases.push(release);
       }
     },
-  });
+  };
+  const refreshXGestionPlans = createXGestionPlanRefresher(planOptions);
   await refreshXGestionPlans(config.xgestionDeliveries);
+  const planFallback = config.xgestionAutoPlan === true
+    ? createPlanFallback({
+      stateDir, provider: createManagedQaProvider(), prepare: planOptions.prepare,
+    }) : undefined;
   if (config.portal?.enabled === true) {
     const route = routes.master;
     const { workflowRoot, tools, publish } = config.portal;
@@ -217,7 +224,7 @@ async function run() {
 
   let xgestionRefreshWarning = false;
   await withLiveExecutor({
-    stateDir, routes, adoptions, releases, approvals, backendEvidenceResumes, localRepairAdoptions, queuePolicy, preparationDeferrals,
+    stateDir, routes, adoptions, releases, approvals, backendEvidenceResumes, localRepairAdoptions, queuePolicy, preparationDeferrals, planFallback,
     inspectAdoption: inspectLiveAdoption,
     trello,
     worker,

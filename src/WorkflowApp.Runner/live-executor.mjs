@@ -63,7 +63,7 @@ async function snapshot(path, value) {
 
 export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, adoptions = [],
   inspectAdoption, verifyAuthority, releases = [], approvals, backendEvidenceResumes = [], localRepairAdoptions = [],
-  preparationDeferrals = new Set(),
+  preparationDeferrals = new Set(), planFallback,
   queuePolicy = {},
   archiveExitedGuide = parkExitedQaGuide,
   archiveBlockedGuide = parkBlockedQaGuide,
@@ -497,6 +497,8 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
             if ((job.phase === 'prepared' || finishedDiagnosis.has(job.phase)) && !releasing.has(job.id)) {
               const matching = releases.filter(release => (job.phase === 'prepared' || release.acceptsClosedPreparation === true) &&
                 release.matches(job));
+              if (!matching.length && planFallback && route && job.phase === 'prepared' && job.card.source === 'xgestion' &&
+                  job.receipt?.files?.length && !preparationDeferrals.has(job.id)) matching.push(planFallback);
               if (matching.length === 1) {
                 const reportProgress = state => reportRelease(job, state);
                 if (!releaseProgress.has(job.id))

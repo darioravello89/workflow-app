@@ -128,7 +128,7 @@ function baselineFitsTrello(baseline) {
   return body.length + '```text\n\n\nReferencia: XSOFT-QA::BASE\n```'.length + 24 <= qaCommentLimit;
 }
 
-function preparedBaseline(value) {
+export function preparedBaseline(value) {
   if (!value || ![1, 2, 3, 5, 8, 13, 21].includes(value.points) ||
       !Array.isArray(value.scenarios) || !value.scenarios.length || value.scenarios.length > 100) return null;
   const preparation = qaHours(value.preparationHours);

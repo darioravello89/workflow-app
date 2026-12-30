@@ -117,7 +117,7 @@ test('archiva sólo la preparación sellada cuando el mismo ingreso se entregó 
 
 async function fixture(t, behavior = 'success', { loadQaPdf, loadQaImage, loadGifFrames,
   repository = 'xsoft/xgestion2', outputNext = 'Verificar el resultado.', changedFile = 'fix.txt',
-  outputTests = [], requiresVisualApproval = false, codex = { path: process.execPath }, executeOverride } = {}) {
+  outputTests = [], delivery, requiresVisualApproval = false, codex = { path: process.execPath }, executeOverride } = {}) {
   const directory = await mkdtemp(join(tmpdir(), 'workflow-headless-test-'));
   const checkout = await mkdtemp(join(tmpdir(), 'workflow-headless-source-'));
   t.after(() => Promise.all([rm(directory, { recursive: true, force: true }), rm(checkout, { recursive: true, force: true })]));
@@ -186,7 +186,7 @@ async function fixture(t, behavior = 'success', { loadQaPdf, loadQaImage, loadGi
             summary:'Resultado local.', next:${JSON.stringify(outputNext)},
             files:${JSON.stringify(references ? ['src/manual.md'] : changed ? [changedFile] : [])},
             tests:${JSON.stringify(outputTests)}, flow:'Revisar el caso',dataChanges:'Se conservan las tablas existentes.',
-            requiresVisualApproval:${JSON.stringify(requiresVisualApproval)}
+            requiresVisualApproval:${JSON.stringify(requiresVisualApproval)}, delivery:${JSON.stringify(delivery)}
           }));
           console.log(JSON.stringify({type:'turn.completed'}));
         }
@@ -871,6 +871,20 @@ async function approvedFirstIteration(worker, route, jobId, kind = 'definition')
   };
   return { question, approval, evidenceSha256: proposal.evidenceSha256, branch: proposal.branch };
 }
+
+test('la preparación de XGestión guarda la guía completa sin depender del texto breve de pantalla', async t => {
+  const delivery = { qaManual: 'Novedades para verificar\n' + 'paso '.repeat(600), qaBaseline: null };
+  const { worker, route, jobId, commands } = await fixture(t, 'success', { repository: 'darioravello89/xgestion2', delivery });
+  const scope = { card, route, jobId };
+  const prepared = await worker.prepare(scope);
+  const result = await worker.run({ ...scope, prepared });
+  assert.equal(result.phase, 'prepared');
+  assert.deepEqual(result.receipt.xgestion, delivery);
+  assert.match(commands[0].prompt, /delivery\.qaManual/);
+  const argv = commands[0].argv;
+  const schema = JSON.parse(await readFile(argv[argv.indexOf('--output-schema') + 1], 'utf8'));
+  assert.ok(schema.required.includes('delivery'));
+});
 
 test('runs a first iteration in local write mode only after pinning its exact approved proposal', async t => {
   const { worker, route, jobId, commands } = await fixture(t);
