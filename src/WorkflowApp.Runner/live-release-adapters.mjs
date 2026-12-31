@@ -8,7 +8,8 @@ import { createChromeDriveWriter } from './live-drive-chrome.mjs';
 import { createLiveFtps, readLiveFtpsProfile } from './live-ftps.mjs';
 import { createXGestionInstaller } from './live-installer.mjs';
 import { createManagedQaProvider, createQaSteps, qaPlanFingerprint } from './live-qa.mjs';
-import { readXGestionDelivery } from './live-delivery.mjs';
+import { readPriorAliasEvidence, readXGestionDelivery } from './live-delivery.mjs';
+import { withRecoveryLease } from './recovery.mjs';
 
 const unavailable = { state: 'unknown' };
 const input = name => name.startsWith('installer-') ? 'installer-seal' : 'jar-seal';
@@ -82,13 +83,16 @@ function readNovelty(archive, jar, title) {
 
 export async function releaseAdapters({ plan, stateDir, powershell, verifyAuthority }) {
   const adapters = {};
+  const driveOnly = plan.scope.ltsBatchMode === 'drive-qa';
+  const grouped = Array.isArray(plan.scope.ltsMembers);
+  const currentBaseline = step => (plan.scope.ltsBatchMode || plan.scope.qaFirst) && readPriorAliasEvidence(stateDir, plan.scope).get(step);
   if (plan.build) {
     adapters['jar-seal'] = createXGestionBuild({
       ...plan.build, powershell, stateDir: join(stateDir, 'builds'),
       route: async () => ({ developmentRoot: plan.build.developmentRoot }),
     });
   }
-  if (plan.installer) {
+  if (plan.installer && !driveOnly) {
     adapters['installer-seal'] = createXGestionInstaller({
       ...plan.installer, powershell, stateDir: join(stateDir, 'installers'),
     });
@@ -96,33 +100,50 @@ export async function releaseAdapters({ plan, stateDir, powershell, verifyAuthor
   if (plan.drive) {
     let reader;
     const connected = () => reader ??= createOfficialDriveReader(plan.drive).catch(error => { reader = null; throw error; });
-    const chrome = plan.drive.chrome && createChromeDriveWriter({
+    const writer = plan.drive.chrome && createChromeDriveWriter({
       ...plan.drive.chrome, powershell, verifyAuthority, stateDir: join(stateDir, 'drive-chrome'),
     });
-    const drive = createLiveDrive({ targets: plan.drive.targets, chrome, reader: {
-      metadata: async file => (await connected()).metadata(file),
-      media: async file => (await connected()).media(file),
-    } });
-    for (const step of Object.keys(plan.drive.targets)) {
+    const chrome = writer && { ...writer, replaceVersion: input =>
+      withRecoveryLease(join(stateDir, 'drive-chrome-authority.sqlite'), () => writer.replaceVersion(input)) };
+    for (const [step, target] of Object.entries(plan.drive.targets)) {
+      if (driveOnly && step !== 'jar-drive') continue;
+      let drive, priorSha;
+      const adapter = () => {
+        const baseline = currentBaseline(step);
+        if (!drive || priorSha !== baseline?.sha256) {
+          priorSha = baseline?.sha256;
+          const pinned = baseline?.destination === target.id
+            ? { ...target, baselineSha256: baseline.sha256, baselineSizeBytes: baseline.sizeBytes } : target;
+          drive = createLiveDrive({ targets: { [step]: pinned }, chrome, reader: {
+            metadata: async file => (await connected()).metadata(file),
+            media: async file => (await connected()).media(file),
+          } });
+        }
+        return drive;
+      };
       adapters[step] = {
-        observe: (kind, scope, evidence) => drive.observe(kind, scope, evidence.get(input(kind))),
-        ...(drive.enabled && { apply: (kind, scope, evidence) => drive.apply(kind, scope, evidence.get(input(kind))) }),
+        observe: (kind, scope, evidence) => adapter().observe(kind, scope, evidence.get(input(kind))),
+        ...(chrome && { apply: (kind, scope, evidence) => adapter().apply(kind, scope, evidence.get(input(kind))) }),
       };
     }
   }
-  if (plan.ftps) {
+  if (plan.ftps && !driveOnly) {
     const { pythonExecutable, publisherPath, envPath } = plan.ftps;
     const local = { pythonExecutable, publisherPath, envPath };
     const original = await privateJson(plan.ftps.baselinePath);
-    for (const baseline of original.receipts ?? []) {
-      const step = baseline.kind;
-      if (!['jar-ftps', 'installer-ftps'].includes(step) || baseline.filename !== plan.scope.targets[step]) continue;
+    for (const pinned of original.receipts ?? []) {
+      const step = pinned.kind;
+      if (!['jar-ftps', 'installer-ftps'].includes(step) || pinned.filename !== plan.scope.targets[step]) continue;
+      const verifiedBaseline = () => {
+        const previous = currentBaseline(step);
+        return previous ? { ...pinned, digest: previous.sha256, sizeBytes: previous.sizeBytes, path: previous.path } : pinned;
+      };
       const operation = { id: `${plan.scope.owner}:${step}`, kind: step };
       const target = await readLiveFtpsProfile({ ...local, kind: step });
-      const packageOptions = artifact => ({ artifactPath: artifact.path, filename: baseline.filename, sha256: artifact.sha256,
+      const packageOptions = artifact => ({ artifactPath: artifact.path, filename: pinned.filename, sha256: artifact.sha256,
         sizeBytes: artifact.sizeBytes });
       const remote = receipt => verified({ commit: plan.scope.commit, sha256: receipt.digest, sizeBytes: receipt.sizeBytes,
-        destination: baseline.filename, path: receipt.path, readBackVerified: true });
+        destination: pinned.filename, path: receipt.path, readBackVerified: true });
       const ftps = (artifact, write = false) => createLiveFtps({ ...local, ...packageOptions(artifact),
         operationId: operation.id, kind: step, target, write });
       let confirmed;
@@ -134,16 +155,17 @@ export async function releaseAdapters({ plan, stateDir, powershell, verifyAuthor
           const current = await ftps(artifact).observe(operation);
           if (current.state === 'applied') { confirmed = current.receipt; return remote(confirmed); }
           if (current.reason !== 'remote-different') return unavailable;
-          if (!confirmedBaseline) {
+          const baseline = verifiedBaseline();
+          if (confirmedBaseline !== baseline.digest) {
             const prior = await ftps({ ...artifact, sha256: baseline.digest,
               sizeBytes: baseline.sizeBytes }).observe(operation);
-            confirmedBaseline = prior.state === 'applied' && prior.receipt.targetKey === baseline.targetKey;
+            confirmedBaseline = prior.state === 'applied' && prior.receipt.targetKey === baseline.targetKey ? baseline.digest : null;
           }
           return confirmedBaseline ? { state: 'absent', safeToRetry: false } : unavailable;
         },
         async apply(kind, scope, evidence) {
           const artifact = evidence.get(input(kind));
-          const client = ftps(artifact, { mode: 'replace-existing', baseline, async withAuthority(effect, perform) {
+          const client = ftps(artifact, { mode: 'replace-existing', baseline: verifiedBaseline(), async withAuthority(effect, perform) {
             if (effect.operationId !== operation.id || !await verifyAuthority())
               throw new Error('LIVE_RELEASE_AUTHORITY_REQUIRED');
             await perform(); // advanceLiveDelivery holds the persisted effect intent and alias lease.
@@ -154,7 +176,8 @@ export async function releaseAdapters({ plan, stateDir, powershell, verifyAuthor
     }
   }
   if (plan.qa && plan.drive) {
-    const qaPlan = plan.qa.planPath ? await privateJson(plan.qa.planPath) : plan.qa;
+    const inputQa = plan.qa.planPath ? await privateJson(plan.qa.planPath) : plan.qa;
+    const qaPlan = { ...inputQa, ltsBatchMode: plan.scope.ltsBatchMode, qaFirst: plan.scope.qaFirst };
     for (const field of ['cardId', 'entryActionId', 'branch', 'commit', 'qaListId'])
       if (qaPlan[field] !== plan.scope[field]) throw new Error('LIVE_RELEASE_QA_MISMATCH');
     const req = createRequire(join(await realpath(plan.drive.packageRoot), 'package.json'));
@@ -199,7 +222,7 @@ export async function releaseAdapters({ plan, stateDir, powershell, verifyAuthor
       const downloaded = proof => ({ ...proof, branch: qaPlan.branch, downloadVerified: proof.readBackVerified });
       return createQaSteps({ plan: resolved, provider,
         artifacts: { jar: { ...jar, name: basename(jar.path), noveltyVerified: true, noveltyTitle: qaPlan.noveltyTitle },
-          drive: downloaded(drive), ftps: downloaded(ftps) },
+          drive: downloaded(drive), ...(ftps && { ftps: downloaded(ftps) }) },
         async authorize(scope) {
           return scope.cardId === qaPlan.cardId && scope.entryActionId === qaPlan.entryActionId &&
             scope.commit === jar.commit && scope.sha256 === checkedSha && await verifyAuthority();
@@ -222,6 +245,20 @@ export async function releaseAdapters({ plan, stateDir, powershell, verifyAuthor
           return comment ? qa.applyQaComment() : qa.applyQaMove();
         },
       };
+    }
+  }
+  if (grouped) {
+    for (const [index, member] of (plan.qaMembers ?? []).entries()) {
+      const projected = { ...plan, scope: { ...plan.scope, ...plan.scope.ltsMembers[index], ltsMembers: undefined },
+        qa: member, qaMembers: undefined, build: undefined, ftps: undefined, installer: undefined,
+        drive: { ...plan.drive, targets: {}, chrome: undefined } };
+      const qa = await releaseAdapters({ plan: projected, stateDir, powershell, verifyAuthority });
+      for (const step of ['qa-comment', 'qa-move']) {
+        adapters[`${step}:${index}`] = {
+          observe: (_kind, _scope, evidence) => qa[step].observe(step, projected.scope, evidence),
+          apply: (_kind, _scope, evidence) => qa[step].apply(step, projected.scope, evidence),
+        };
+      }
     }
   }
   return adapters;

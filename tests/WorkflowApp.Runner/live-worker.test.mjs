@@ -59,6 +59,68 @@ test('reconcilia los bytes del trabajador en un ancestro sin liberar un checkout
   assert.equal(await workers.verifyCompletedCheckout({ job: modified, delivery }), false);
 });
 
+test('reconcilia un intento sin recibo sólo con entrega exacta, proceso terminado y checkout limpio', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'workflow-unsealed-delivery-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const checkout = join(root, 'development'), buildRoot = join(root, 'build'), runsDir = join(root, 'runs');
+  await mkdir(checkout);
+  await mkdir(buildRoot);
+  const hash = value => createHash('sha256').update(value).digest('hex');
+  const jobId = 'closed-run';
+  const run = join(runsDir, hash(jobId));
+  await mkdir(run, { recursive: true });
+  const git = (...args) => execFileSync('git', ['-C', checkout, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const branch = 'release/189';
+  const repository = 'darioravello89/xgestion2';
+  git('init', '-b', branch);
+  git('remote', 'add', 'origin', 'https://github.com/' + repository + '.git');
+  const publish = message => {
+    git('add', '--', 'fix.txt');
+    git('-c', 'user.name=QA', '-c', 'user.email=qa@example.invalid', 'commit', '--no-gpg-sign', '-m', message);
+    const next = git('rev-parse', 'HEAD');
+    git('update-ref', 'refs/remotes/origin/' + branch, next);
+    return next;
+  };
+  await writeFile(join(checkout, 'fix.txt'), 'Base cuando empezó el intento');
+  const base = publish('Ingreso de QA');
+  await writeFile(join(checkout, 'fix.txt'), 'Fix publicado');
+  const commit = publish('Entrega');
+  git('branch', '--set-upstream-to=origin/' + branch);
+  await writeFile(join(checkout, 'fix.txt'), 'El desarrollo continuó');
+  publish('Siguiente revisión');
+  const snapshot = join(root, 'snapshot.json');
+  const owner = 'manual-qa';
+  await writeFile(snapshot, JSON.stringify({ kind: 'xsoft-build-worktree-v1', repoId: 'xgestion', owner, commit, branch,
+    repoRoot: buildRoot, developmentRoot: checkout, buildCheckoutReleased: true }));
+  const identity = { jobId, cardId: card.id, entryActionId: card.entryActionId, pendingQaCommentId: card.pendingQaCommentId,
+    checkout, branch, repository, remote: 'origin', head: base, upstream: base, gitCommonDir: join(checkout, '.git') };
+  const pin = hash(JSON.stringify(identity));
+  const job = { phase: 'uncertain', resource: checkout, prepared: { ...identity, pin }, receipt: null };
+  const delivery = { snapshot, buildRoot, owner, commit, branch, cardId: card.id,
+    entryActionId: card.entryActionId, qaCommentId: card.pendingQaCommentId };
+  const write = (file, value) => writeFile(join(run, file + '.json'), JSON.stringify(value));
+  await write('intent', { jobId, pin });
+  await write('session', { pin, sessionId });
+  await write('exit', { pin, sessionId, code: 0, completed: false });
+  await write('agent-result', { outcome: 'approval_wait', files: [] });
+  await write('process', { pin, pid: process.pid });
+  const worker = createHeadlessWorker({ runsDir });
+  const allow = async () => true;
+  assert.equal(await worker.verifyCompletedDelivery(job, delivery, allow), false, 'Aún hay un dueño activo');
+  const child = spawn(process.execPath, ['-e', '']);
+  await once(child, 'exit');
+  await write('process', { pin, pid: child.pid });
+  assert.equal(await worker.verifyCompletedDelivery(job, delivery, async () => false), false);
+  assert.equal(await worker.verifyCompletedDelivery(job, delivery, allow), true);
+  assert.equal(await worker.verifyCompletedDelivery(job, { ...delivery, qaCommentId: 'c'.repeat(24) }, allow), false);
+  await write('agent-result', { outcome: 'blocked', files: ['fix.txt'] });
+  assert.equal(await worker.verifyCompletedDelivery(job, delivery, allow), false);
+  await write('agent-result', { outcome: 'approval_wait', files: [] });
+  await writeFile(join(checkout, 'preservar.txt'), 'Trabajo no publicado');
+  await assert.rejects(worker.verifyCompletedDelivery(job, delivery, allow), { code: 'WORKER_CHECKOUT_DIRTY' });
+  assert.equal(await readFile(join(checkout, 'preservar.txt'), 'utf8'), 'Trabajo no publicado');
+});
+
 test('archiva sólo la preparación sellada cuando el mismo ingreso se entregó desde otro checkout', async t => {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'workflow-superseded-checkout-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -143,7 +205,8 @@ async function fixture(t, behavior = 'success', { loadQaPdf, loadQaImage, loadGi
       return '';
     }
     if (op === 'merge-base') {
-      if (!state.canFastForward) throw new Error('diverged');
+      if (!state.canFastForward || state.localAhead && rest[1] === state.head && rest[2] === state.remoteTip)
+        throw Object.assign(new Error('not an ancestor'), { code: 1 });
       return '';
     }
     if (op === 'merge') {
@@ -295,6 +358,21 @@ test('dispatch preparation protects divergent and dirty XGestión checkouts', as
   state.dirtyAfterFetch = true;
   await assert.rejects(worker.prepare(args), {code: 'WORKER_CHECKOUT_DIRTY'});
   assert.ok(!gitCommands.some(([op]) => op === 'merge'));
+});
+
+test('espera el commit local de otro trabajo y retoma al verlo publicado sin cambiar las fuentes', async t => {
+  const { worker, route, state, jobId, gitCommands } = await fixture(t, 'success', { repository: 'darioravello89/xgestion2' });
+  const input = { card: { ...card, source: 'xgestion', branch: route.branch }, route, jobId, refreshUpstream: true };
+  state.head = 'a'.repeat(40);
+  state.localAhead = true;
+  await assert.rejects(worker.prepare(input), { code: 'WORKER_BRANCH_AHEAD' });
+  assert.equal(state.head, 'a'.repeat(40));
+  assert.equal(state.upstream, sha);
+  state.remoteTip = state.head;
+  const prepared = await worker.prepare(input);
+  assert.equal(prepared.head, prepared.upstream);
+  assert.equal(prepared.head, state.remoteTip);
+  assert.ok(!gitCommands.some(([operation]) => ['merge', 'reset', 'push'].includes(operation)));
 });
 
 test('keeps a completed blocked QA attempt with a long guide and a clean checkout', async t => {

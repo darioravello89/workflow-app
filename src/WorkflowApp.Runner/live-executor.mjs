@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { mkdir, rename, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative } from 'node:path';
+import { isAbsolute, join, relative, resolve } from 'node:path';
 import { openLiveJournal, workerId } from './live-journal.mjs';
 import { withRecoveryLease } from './recovery.mjs';
 import { readXGestionDelivery } from './live-delivery.mjs';
@@ -21,6 +21,7 @@ const backgroundDelivery = new Set(['delivery-checking', 'delivery-building', 'd
 const code = (error) => [error?.code, error?.message].find(value => /^(?:LIVE|WORKER)_[A-Z0-9_]+$/.test(value))
   ?? 'LIVE_EXECUTION_UNAVAILABLE';
 const sameAdmission = (left, right) => left.cardId === right.cardId && left.entryActionId === right.entryActionId;
+const checkoutKey = path => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
 const noChanges = receipt => Array.isArray(receipt?.files) && receipt.files.length === 0;
 const hasEvidence = input => typeof input === 'string' ? Boolean(input.trim()) :
   Boolean(input && !Array.isArray(input) && typeof input === 'object' && Object.keys(input).length);
@@ -54,6 +55,7 @@ function staleUnsentProposal(job) {
 }
 const ticketNumber = card => /^#?(\d{4,9})\b/.exec(String(card.ticket ?? card.name ?? ''))?.[1];
 const nextCheck = (time, attempts) => new Date(Date.parse(time) + Math.min(300_000, 30_000 * 2 ** Math.min(attempts, 4))).toISOString();
+const branchAheadReason = 'La rama tiene commits locales pendientes de publicación.';
 
 async function snapshot(path, value) {
   const temp = `${path}.${process.pid}.tmp`;
@@ -128,7 +130,10 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
       const check = Promise.resolve().then(() => approvals.check(submitted))
         .then(async result => {
           if (!approvalResults.has(result?.phase)) throw new Error('LIVE_APPROVAL_RESULT_INVALID');
-          const updated = save(submitted, { ...waitFor(result.phase, result.reason ?? null, result.next ?? null),
+          const waitingForPush = result.phase === 'approval_approved' && submitted.phase === result.phase &&
+            submitted.reason === branchAheadReason && !result.reason;
+          const updated = save(submitted, { ...waitFor(result.phase,
+            waitingForPush ? submitted.reason : result.reason ?? null, waitingForPush ? submitted.next : result.next ?? null),
             ...(result.approval && { receipt: { ...submitted.receipt, approval: result.approval } }) });
           if (route && result.phase === 'approval_approved' && result.approvedDefinition?.branch === route.branch &&
               await verifyAuthority()) {
@@ -253,16 +258,20 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
 
     function reconcileClosedDelivery(job) {
       const { card, prepared, receipt, resource } = job;
-      if (job.inLane || job.phase !== 'prepared' || !worker.verifyCompletedDelivery ||
+      const unsealed = job.phase === 'uncertain' && receipt === null;
+      if (job.inLane || !(job.phase === 'prepared' || unsealed) || !worker.verifyCompletedDelivery ||
           !prepared || !sameAdmission(prepared, card) || !/^[a-f0-9]{64}$/.test(prepared.pin ?? '') ||
-          prepared.pin !== receipt?.pin ||
+          (!unsealed && prepared.pin !== receipt?.pin) ||
+          (card.pendingQaCommentId != null && card.pendingQaCommentId !== prepared.pendingQaCommentId) ||
           !isAbsolute(resource ?? '') || !isAbsolute(prepared.checkout ?? '') ||
           relative(resource, prepared.checkout) !== '') return false;
-      const delivery = readXGestionDelivery(stateDir, card);
-      if (!delivery?.closed || (receipt.commit && receipt.commit !== delivery.commit)) return false;
+      const delivery = readXGestionDelivery(stateDir, { ...card, pendingQaCommentId: prepared.pendingQaCommentId });
+      if (!delivery?.closed || (receipt?.commit && receipt.commit !== delivery.commit) ||
+          (unsealed && prepared.jobId !== workerId(job.id, job.attempts))) return false;
       begin(job, async () => {
-        const stillOwns = current => current && !current.inLane && current.phase === 'prepared' &&
-          current.resource === resource && current.prepared?.pin === prepared.pin;
+        const stillOwns = current => current && !current.inLane && current.phase === job.phase &&
+          current.resource === resource && current.prepared?.pin === prepared.pin &&
+          (!unsealed || current.receipt === null);
         const authorize = async () => !boardWarning && !authorityWarning && await verifyAuthority() &&
           stillOwns(journal.get(job.id));
         let confirmed;
@@ -354,9 +363,12 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
       } catch (error) {
         if (!current()) return;
         const reason = code(error);
-        save(job, { ...waitFor(approvedDefinition ? 'approval_approved' : 'retry_wait', reason,
-          'Volver a comprobar automáticamente la rama y el entorno local.'),
-          retryAt: nextCheck(clock(), attempts), attempts });
+        const waitingForPush = reason === 'WORKER_BRANCH_AHEAD';
+        const now = clock();
+        save(job, { ...waitFor(approvedDefinition ? 'approval_approved' : 'retry_wait', waitingForPush ? branchAheadReason : reason,
+          waitingForPush ? `${branchAheadReason} Workflow App retoma automáticamente cuando estén en el remoto.` :
+            'Volver a comprobar automáticamente la rama y el entorno local.'),
+          retryAt: waitingForPush ? new Date(Date.parse(now) + 30_000).toISOString() : nextCheck(now, attempts), attempts });
         return;
       }
       if (!current()) return;
@@ -476,23 +488,25 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
           // Journal order provides the same FIFO tie-break within every priority.
           const jobs = journal.all().sort((left, right) => rank(left) - rank(right));
           const resources = new Map(jobs.filter(job => job.resource && (retained.has(job.phase) || finishedDiagnosis.has(job.phase)))
-            .map(job => [job.resource, job]));
-          for (const [id, { checkout }] of starting) resources.set(checkout, journal.get(id));
+            .map(job => [checkoutKey(job.resource), job]));
+          for (const [id, { checkout }] of starting) resources.set(checkoutKey(checkout), journal.get(id));
           for (const adoption of adoptions) {
             const job = jobs.find(job => sameAdmission(adoption, job.card));
-            if (!resources.has(adoption.checkout) && (!job || paused(job) && ['queued', 'waiting'].includes(job.phase)))
-              resources.set(adoption.checkout, { card: adoption, inLane: job?.inLane });
+            const key = checkoutKey(adoption.checkout);
+            if (!resources.has(key) && (!job || paused(job) && ['queued', 'waiting'].includes(job.phase)))
+              resources.set(key, { card: adoption, inLane: job?.inLane });
           }
           for (const job of jobs) {
             if (paused(job) || starting.has(job.id) || pending.has(job.id)) continue;
             const candidate = Object.hasOwn(routes, job.card.branch) ? routes[job.card.branch] : null;
             const route = candidate && (!candidate.source || candidate.source === job.card.source) ? candidate : null;
+            const key = route ? checkoutKey(route.checkout) : null;
             const backoff = job.retryAt && Date.parse(job.retryAt) > Date.parse(clock());
             if (waitingForPreparedReview(job)) continue;
             if (job.inLane && job.phase === 'approval_approved' && !backoff && !checkingApprovals.has(job.id) &&
-                route && !resources.has(route.checkout) && approvals) {
+                route && !resources.has(key) && approvals) {
               checkApproval(job, route);
-              resources.set(route.checkout, job);
+              resources.set(key, job);
             } else if (job.phase !== 'approval_approved' || !backoff) checkApproval(job);
             if ((job.phase === 'prepared' || finishedDiagnosis.has(job.phase)) && !releasing.has(job.id)) {
               const matching = releases.filter(release => (job.phase === 'prepared' || release.acceptsClosedPreparation === true) &&
@@ -504,7 +518,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
                 if (!releaseProgress.has(job.id))
                   reportProgress(waitFor('delivery-checking', null, 'Verificar el plan de entrega y sus recibos.'));
                 const poll = matching[0].step(job, reportProgress,
-                  scope => journal.get(scope.cardId + ':' + scope.entryActionId)).then(state => {
+                  scope => journal.get(scope.cardId + ':' + scope.entryActionId), () => journal.all()).then(state => {
                   reportProgress(state);
                   if (state.phase === 'qa-evidence-requested' && state.qaEvidenceRequest) {
                     save(job, { phase: state.phase, resource: null, reason: null, next: state.next,
@@ -520,8 +534,8 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
                   }
                   const proof = state.developmentRelease;
                   const expectedCommit = state.preparedCommit ?? job.receipt?.commit;
-                  const update = state.preparedCommit && job.receipt?.commit !== state.preparedCommit
-                    ? { receipt: { ...job.receipt, commit: state.preparedCommit } } : {};
+                   const update = state.stage || state.preparedCommit && job.receipt?.commit !== state.preparedCommit
+                     ? { receipt: { ...job.receipt, commit: state.preparedCommit, ...(state.stage && { ltsStage: state.stage }) } } : {};
                   if (proof && isAbsolute(proof.developmentRoot ?? '') && isAbsolute(job.resource ?? '') &&
                       proof.commit === expectedCommit && relative(job.resource, proof.developmentRoot) === '') update.resource = null;
                   if (Object.keys(update).length) save(job, update);
@@ -553,8 +567,8 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
             } else if (preparationDeferrals.has(job.id)) {
               save(job, waitFor('waiting', 'Esta devolución espera el cierre de la publicación anterior.',
                 'Workflow App retoma la preparación cuando se verifique la base de publicación de este ingreso.'));
-            } else if (resources.has(route.checkout)) {
-              const reservation = resources.get(route.checkout);
+            } else if (resources.has(key)) {
+              const reservation = resources.get(key);
               const ticket = ticketNumber(reservation.card);
               const owner = ticket ? `la tarjeta #${ticket}` : 'otra tarjeta';
               const historical = reservation.inLane === false;
@@ -563,7 +577,7 @@ export async function withLiveExecutor({ stateDir, trello, worker, routes = {}, 
                   'Workflow App vuelve a comprobar automáticamente si la rama quedó libre.'));
             } else {
               startPreparation(job, route);
-              resources.set(route.checkout, job);
+              resources.set(key, job);
             }
           }
         }

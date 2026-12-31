@@ -69,8 +69,17 @@ function driveUrl(value) {
   } catch { return false; }
 }
 
+export function xGestionQaGuide(value) {
+  const guide = normalize(value);
+  if (guide.includes(fences)) return guide;
+  const body = guide.replace(/^QA Manual(?:[ \t]+[—–-][ \t]+[^\n]+)?(?:\n|$)/i, '').trim();
+  return /^QA Manual\b/i.test(body) ? guide : body;
+}
+
 export function prepareQaDelivery(plan, artifacts) {
   const initial = plan.qaReturnId === null;
+  const ftpAtBatchClose = plan.ltsBatchMode !== undefined;
+  const driveFirst = ftpAtBatchClose || plan.qaFirst === true;
   if (![plan.cardId, plan.boardId, plan.sourceListId, plan.qaListId, plan.entryActionId]
     .every(value => id.test(value ?? '')) || plan.sourceListId === plan.qaListId ||
       !plainLine(plan.qaListName) || !Number.isSafeInteger(plan.qaId) || plan.qaId <= 0 ||
@@ -79,23 +88,30 @@ export function prepareQaDelivery(plan, artifacts) {
         : !id.test(plan.qaReturnId ?? '') || !id.test(plan.priorCommentId ?? '') ||
           !Number.isSafeInteger(plan.priorIteration) || plan.priorIteration <= 0) ||
       !sha.test(plan.qaPlanHash ?? '') || !branchName.test(plan.branch ?? '') || !commitId.test(plan.commit ?? '') ||
-      !priority.has(plan.priorityKind) || !plainLine(plan.noveltyTitle))
+      !priority.has(plan.priorityKind) || !plainLine(plan.noveltyTitle) ||
+      (plan.qaFirst !== undefined && (plan.qaFirst !== true || plan.branch.endsWith('-lts') || plan.historicalRetest)) ||
+      (ftpAtBatchClose && (plan.branch !== 'release/189-lts' || plan.historicalRetest ||
+        !['drive-qa', 'batch-final'].includes(plan.ltsBatchMode))))
     throw new Error('El alcance administrado de QA no está verificado.');
   const { jar, drive, ftps, archive } = artifacts ?? {};
   if (!jar || jar.branch !== plan.branch || jar.commit !== plan.commit || !sha.test(jar.sha256 ?? '') ||
       !Number.isSafeInteger(jar.sizeBytes) || jar.sizeBytes <= 0 || !plainLine(jar.name) ||
       jar.noveltyVerified !== true || jar.noveltyTitle !== plan.noveltyTitle ||
-      !verifiedArtifact(drive, jar) || !verifiedArtifact(ftps, jar) ||
-      !driveUrl(drive.url) || !plainLine(drive.revision) || !plainLine(ftps.path, 500) ||
-      !ftps.path.startsWith('/') || /[@?#]/.test(ftps.path))
-    throw new Error('Falta verificar el mismo SHA y tamaño del artefacto y la novedad en Drive y FTPS.');
+      !verifiedArtifact(drive, jar) || !driveUrl(drive.url) || !plainLine(drive.revision) ||
+      (!driveFirst && (!verifiedArtifact(ftps, jar) || !plainLine(ftps.path, 500) ||
+        !ftps.path.startsWith('/') || /[@?#]/.test(ftps.path))))
+    throw new Error(driveFirst ? 'Falta verificar el JAR exacto y su novedad en Drive.' :
+      'Falta verificar el mismo SHA y tamaño del artefacto y la novedad en Drive y FTPS.');
   if (plan.historicalRetest && (initial || !verifiedArtifact(archive, jar) || !driveUrl(archive.url) ||
       !plainLine(archive.revision) || new URL(archive.url).pathname.split('/')[3] === new URL(drive.url).pathname.split('/')[3]))
     throw new Error('La guía requiere una copia histórica de Drive con el mismo SHA y tamaño.');
   const destinations = plan.historicalRetest
     ? [`Drive (copia de esta entrega): ${archive.url}`]
+    : driveFirst
+    ? [`Drive: ${drive.url}`, `Revisión de Drive: ${drive.revision}`,
+      ftpAtBatchClose ? 'FTPS se actualiza con el JAR final al cerrar la tanda.' : 'FTPS se actualiza después del pase a QA.']
     : [`Drive: ${drive.url}`, `FTPS: ${ftps.path}`];
-  const guide = normalize(plan.guide);
+  const guide = xGestionQaGuide(plan.guide);
   if (!guide || guide.length > 12_000 || guide.includes(fences) || /^QA Manual\b/i.test(guide))
     throw new Error('La guía debe contener texto plano y no superar el presupuesto del Backend QA.');
   const deliveryKey = `xgestion:${plan.commit}:${initial ? 'ingreso-' + plan.entryActionId : 'qa-' + plan.qaReturnId}`;

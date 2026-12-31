@@ -3,10 +3,10 @@ import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { withRecoveryLease } from './recovery.mjs';
+import { buildAttemptDirectories } from './live-build.mjs';
 
 const id = /^[a-f0-9]{24}$/;
 const sha = /^[a-f0-9]{40}$/;
-const attempts = ['', 'validation-retry', 'worktree-retry'];
 const invalid = () => new Error('LIVE_DELIVERY_RETRY_UNVERIFIED');
 const sameAdmission = (left, right) => ['cardId', 'entryActionId', 'branch', 'owner', 'qaCommentId']
   .every(key => left?.[key] === right[key]);
@@ -34,7 +34,7 @@ async function preserveFailure(stateDir, scope, rows, hasExited) {
   if ((!active && !archived) || (active && archived) ||
       (active && relative(active, target)) || (archived && relative(archived, archive))) throw invalid();
   const root = active || archived;
-  const stages = await Promise.all(attempts.map(async attempt => {
+  const stages = await Promise.all(buildAttemptDirectories.map(async attempt => {
     const path = join(root, attempt);
     if (await json(join(path, 'sealed.json'))) throw invalid();
     return json(join(path, 'phase.json'));
@@ -62,7 +62,8 @@ export async function retryUnpublishedDelivery({ stateDir, scope, nextCommit, au
       typeof authorize !== 'function') throw invalid();
   const root = await realpath(stateDir);
   const key = createHash('sha256').update(JSON.stringify([scope.cardId, scope.entryActionId])).digest('hex');
-  return withRecoveryLease(join(root, 'delivery-authority.sqlite'), async () => {
+  const lease = Array.isArray(scope.ltsMembers) || scope.qaFirst === true ? `delivery-${key}.sqlite` : 'delivery-authority.sqlite';
+  return withRecoveryLease(join(root, lease), async () => {
     const db = new DatabaseSync(join(root, 'deliveries.sqlite'), { timeout: 3000 });
     let transaction = false;
     try {

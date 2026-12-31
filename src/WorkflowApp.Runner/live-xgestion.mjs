@@ -4,6 +4,8 @@ import { lstat, mkdir, mkdtemp, open, readFile, realpath, rename, rm, rmdir, wri
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { retryUnpublishedDelivery } from './live-delivery-build-retry.mjs';
+import { readXGestionDelivery } from './live-delivery.mjs';
+import { xgestionOperationDirectory } from './live-lts-batch.mjs';
 import { openLiveRelease } from './live-release.mjs';
 import { releaseAdapters } from './live-release-adapters.mjs';
 import { applyVerifiedIntegration, loadVerifiedIntegration, verifiedSyncControls } from './live-xgestion-integrate.mjs';
@@ -383,8 +385,10 @@ async function integratePredecessor({ checkout, plan, predecessor, localCommit, 
 }
 
 export function createLiveXGestion({ plan, stateDir, route, powershell, verifyAuthority, isCurrent, lookup,
-  actionsDisabled, run = git, adapters = releaseAdapters, openDelivery = openLiveRelease }) {
+  isCurrentGroup, actionsDisabled, run = git, adapters = releaseAdapters, openDelivery = openLiveRelease, selectLtsBatch, ltsGroups }) {
   const checkout = route?.checkout;
+  const groupEligible = ltsGroups && !plan.localRepairCommit && !plan.dependsOn &&
+    !plan.startAfterDelivery && plan.branch === 'release/189-lts';
   const approvedFeature = plan.qaReturnId === null && /^[a-f0-9-]{36}$/.test(plan.approval?.id ?? '') &&
     Number.isSafeInteger(plan.approval.revision) && plan.approval.revision > 0 && /^[a-f0-9]{64}$/.test(plan.approval.hash ?? '');
   const titleTypes = approvedFeature ? ['fix', 'feat'] : ['fix'];
@@ -397,7 +401,8 @@ export function createLiveXGestion({ plan, stateDir, route, powershell, verifyAu
       !field(plan.noveltyTitle, 180) || plan.publishBase && !sha.test(plan.publishBase) ||
       plan.localRepairCommit && (!sha.test(plan.localRepairCommit) || !plan.qaReturnId || plan.candidateReview ||
         plan.dependsOn || plan.publishBase) ||
-      plan.validationRepairCommit !== undefined && (!sha.test(plan.validationRepairCommit ?? '') || !plan.qaReturnId) ||
+      plan.validationRepairCommit !== undefined && (!sha.test(plan.validationRepairCommit ?? '') ||
+        !plan.qaReturnId && !groupEligible) ||
       !plan.release?.build || !plan.release?.drive ||
       !plan.release?.ftps || !Array.isArray(plan.release?.allowedEffects) ||
       plan.branch.endsWith('-lts') && !plan.release.installer ||
@@ -406,12 +411,22 @@ export function createLiveXGestion({ plan, stateDir, route, powershell, verifyAu
   const predecessor = plan.startAfterDelivery;
   if (predecessor && (![predecessor.cardId, predecessor.entryActionId].every(value => id.test(value ?? '')) ||
       sameEntry(predecessor, plan))) fail('LIVE_XG_SCOPE');
-  const directory = resolve(stateDir, 'xgestion-operations', digest(plan.cardId + ':' + plan.entryActionId));
+  const directory = xgestionOperationDirectory(stateDir, plan);
   const matches = job => sameEntry(plan, job.card) && job.card.branch === plan.branch && job.card.source === 'xgestion';
   const candidateReviewSha256 = plan.candidateReview ? digest(JSON.stringify(plan.candidateReview)) : undefined;
+  const qaFor = (member, commit) => ({ ...member.qa, cardId: member.cardId, entryActionId: member.entryActionId,
+    qaReturnId: member.qaReturnId, noveltyTitle: member.noveltyTitle, branch: plan.branch, commit });
   let release;
+  let group;
+  let ltsBatchMode;
   let currentJob;
-  return { matches, async step(job, progress = () => {}, findJob = lookup) {
+  async function currentMembers(pairs, stage) {
+    if (pairs.some(({ job }) => !job?.inLane)) return false;
+    if (isCurrentGroup) return isCurrentGroup(pairs, stage);
+    for (const { job, member } of pairs) if (!await isCurrent(job, member, stage)) return false;
+    return true;
+  }
+  return { matches, async step(job, progress = () => {}, findJob = lookup, listJobs = () => [job]) {
     if (!matches(job)) return blocked(messages.LIVE_XG_SCOPE);
     if (predecessor) {
       const prior = findJob?.(predecessor);
@@ -422,11 +437,24 @@ export function createLiveXGestion({ plan, stateDir, route, powershell, verifyAu
     }
     currentJob = job;
     const remoteBase = plan.publishBase ?? plan.baseCommit;
-    const authorize = async stage => await verifyAuthority() && (stage.startsWith('installer-') ||
-      currentJob.inLane && await isCurrent(currentJob, plan, stage));
+    const authorize = async effect => {
+      if (!await verifyAuthority()) return false;
+      if (effect.startsWith('installer-') || effect === 'jar-ftps' && (ltsBatchMode === 'batch-final' || plan.release.scope.qaFirst))
+        return true;
+      if (!group) return currentJob.inLane && await isCurrent(currentJob, plan, effect);
+      const [stage, index] = effect.split(':');
+      const members = stage.startsWith('qa-') ? [group.stages[index === undefined ? 0 : Number(index) + 1]] : group.stages;
+      return currentMembers(members.map(member => ({ job: findJob(member), member: { ...member, branch: plan.branch } })), stage);
+    };
     await mkdir(directory, { recursive: true, mode: 0o700 });
     if (!pathEqual(await realpath(directory), directory)) return blocked(messages.LIVE_XG_SCOPE);
     try {
+      const fast = groupEligible && await ltsGroups.supports(job, directory);
+      if (plan.validationRepairCommit && (fast ? !job.receipt?.ltsStage : !plan.qaReturnId)) fail('LIVE_XG_REVIEW');
+      if (fast && !await readJson(join(directory, 'lts-staging.json'))) await seal(join(directory, 'lts-staging.json'), { pin: job.prepared.pin });
+      const batch = !fast && !release && selectLtsBatch ? await selectLtsBatch(job, listJobs) : { scope: {} };
+      if (batch.phase) return batch;
+      if (!release) ltsBatchMode = batch.scope.ltsBatchMode ?? plan.release.scope.ltsBatchMode;
       if (plan.localRepairCommit) {
         const proof = job.receipt?.localRepair;
         if (proof?.commit !== plan.localRepairCommit || !sha.test(proof.tree ?? '') ||
@@ -463,6 +491,10 @@ export function createLiveXGestion({ plan, stateDir, route, powershell, verifyAu
             return blocked('La rama v189 espera la entrega LTS y el cierre de su instalador.', 'El commit local está registrado. Luego corresponde integrar LTS.');
           commit = await integratePredecessor({ checkout, plan, predecessor: publishedLts, localCommit: base.commit, path: directory, run, authorize });
         }
+        for (const earlier of batch.predecessors ?? []) {
+          if (!sha.test(earlier ?? '')) fail('LIVE_XG_SCOPE');
+          await run(checkout, ['merge-base', '--is-ancestor', earlier, commit]);
+        }
         const ref = 'refs/heads/' + plan.branch;
         const before = await remoteHead(checkout, ref, run);
         if (before !== commit) {
@@ -482,28 +514,67 @@ export function createLiveXGestion({ plan, stateDir, route, powershell, verifyAu
         await seal(join(directory, 'push-verified.json'), pushed);
       }
       if (!sha.test(pushed.commit ?? '') || pushed.pin !== job.prepared.pin) fail('LIVE_XG_COMMIT');
-      const commit = plan.validationRepairCommit ?? pushed.commit;
+      if (fast && !job.receipt.ltsStage) {
+        const stageFile = join(directory, 'lts-stage.json');
+        let stage = await readJson(stageFile);
+        if (!stage) {
+          const exact = await validateCheckout(checkout, job.prepared, run);
+          if (exact.head !== pushed.commit || exact.files.length ||
+              await remoteHead(checkout, 'refs/heads/' + plan.branch, run) !== pushed.commit) fail('LIVE_XG_COMMIT');
+          const { cardId, entryActionId, qaReturnId, preparationEvidence, qa, noveltyTitle } = plan;
+          const profile = digest(JSON.stringify([plan.release.scope.targets, plan.release.build, qa.boardId, qa.qaListId]));
+          stage = { cardId, entryActionId, qaReturnId, preparationEvidence, qa, noveltyTitle, profile,
+            commit: pushed.commit, pin: pushed.pin, stagedAt: new Date().toISOString() };
+          await seal(stageFile, stage);
+        }
+        if (stage.commit !== pushed.commit || stage.pin !== pushed.pin) fail('LIVE_XG_COMMIT');
+        return { phase: 'waiting', reason: 'Correctivo integrado. Espera el FAT JAR de la tanda.',
+          next: 'Agrupar las tarjetas listas de 189-LTS.', preparedCommit: pushed.commit,
+          stage, developmentRelease: { developmentRoot: checkout, commit: pushed.commit } };
+      }
+      if (fast && !group) {
+        const selected = await ltsGroups.select(job, listJobs, async (ancestor, head) => {
+          try { await run(checkout, ['merge-base', '--is-ancestor', ancestor, head]); return true; }
+          catch { return false; }
+        }, staged => currentMembers(staged.map(({ candidate, stage }) => ({ job: candidate, member: { ...stage, branch: plan.branch } })),
+          'group'), { existingOnly: Boolean(plan.validationRepairCommit) });
+        if (selected.phase) return selected;
+        if (!sameEntry(selected.stages[0], plan)) {
+          const delivered = readXGestionDelivery(stateDir, { ...job.card, pendingQaCommentId: plan.qaReturnId });
+          return delivered?.closed ? { phase: 'delivered', xgestionDelivery: delivered, next: 'QA debe verificar la entrega.' }
+            : { phase: 'waiting', reason: 'Esta tarjeta comparte el FAT JAR de la tanda.', next: 'Verificar el pase grupal a QA.' };
+        }
+        group = selected;
+        ltsBatchMode = 'batch-final';
+      }
+      const frozenCommit = group?.commit ?? pushed.commit;
+      const commit = plan.validationRepairCommit ?? frozenCommit;
       if (!release) {
+        const members = group?.stages.slice(1);
         const delivery = { ...plan.release, build: { ...plan.release.build, developmentRoot: checkout },
           scope: { ...plan.release.scope, cardId: plan.cardId, entryActionId: plan.entryActionId,
-            qaCommentId: plan.qaReturnId, qaListId: plan.qa.qaListId, branch: plan.branch, commit },
-          qa: { ...plan.qa, cardId: plan.cardId, entryActionId: plan.entryActionId, qaReturnId: plan.qaReturnId,
-            noveltyTitle: plan.noveltyTitle, branch: plan.branch, commit },
+            qaCommentId: plan.qaReturnId, qaListId: plan.qa.qaListId, branch: plan.branch, commit, ...batch.scope,
+            ...(group && { ltsBatchId: group.id, ltsBatchMode, ltsMembers: members.map(member => ({
+              cardId: member.cardId, entryActionId: member.entryActionId, qaCommentId: member.qaReturnId,
+              qaListId: member.qa.qaListId,
+            })) }) },
+          qa: qaFor(plan, commit), ...(group && { qaMembers: members.map(member => qaFor(member, commit)) }),
         };
         if (plan.validationRepairCommit) {
           const parent = (await run(checkout, ['show', '-s', '--format=%P', commit])).trim();
-          const changed = (await run(checkout, ['diff', '--name-only', '-z', pushed.commit, commit])).split('\0').filter(Boolean);
+          const changed = (await run(checkout, ['diff', '--name-only', '-z', frozenCommit, commit])).split('\0').filter(Boolean);
           const preparedPaths = new Set(reviewedReceipt(job, plan)?.files?.map(file => file.path));
-          if (parent !== pushed.commit || !changed.length ||
+          if (parent !== frozenCommit || !changed.length ||
               changed.some(path => path === novelty || !preparedPaths.has(path))) fail('LIVE_XG_REVIEW');
-          await retryUnpublishedDelivery({ stateDir, scope: { ...delivery.scope, commit: pushed.commit }, nextCommit: commit,
+          await retryUnpublishedDelivery({ stateDir, scope: { ...delivery.scope, commit: frozenCommit }, nextCommit: commit,
             authorize: async () => await authorize('validation-repair') && await actionsDisabled() &&
               await remoteHead(checkout, 'refs/heads/' + plan.branch, run) === commit });
         }
         await mkdir(delivery.directory, { recursive: true, mode: 0o700 });
         const providers = await adapters({ plan: delivery, stateDir, powershell, verifyAuthority });
         const allowed = new Set(delivery.allowedEffects ?? []);
-        release = await openDelivery({ stateDir, plan: delivery, adapters: providers, authorize: effect => allowed.has(effect) && authorize(effect) });
+        release = await openDelivery({ stateDir, plan: delivery, adapters: providers,
+          authorize: effect => allowed.has(effect.split(':')[0]) && authorize(effect) });
       }
       const step = await release.step();
       return { ...step, preparedCommit: commit,

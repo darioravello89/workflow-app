@@ -72,6 +72,29 @@ test('a historical retest links only the independently verified copy of the exac
   assert.ok(!guide.includes(artifacts.ftps.path));
 });
 
+test('LTS batch QA requires exact Drive evidence and does not present FTPS as published', () => {
+  const { plan, artifacts } = fixture();
+  const { ftps, ...candidate } = artifacts;
+  for (const ltsBatchMode of ['drive-qa', 'batch-final']) {
+    const release = { ...plan, ltsBatchMode };
+    const { qaManual } = prepareQaDelivery(release, candidate);
+    assert.ok(qaManual.includes('Revisión de Drive: reply-id'));
+    assert.ok(qaManual.includes('FTPS se actualiza con el JAR final al cerrar la tanda.'));
+    assert.ok(!qaManual.includes(ftps.path));
+    assert.throws(() => prepareQaDelivery(release, { ...candidate, drive: { ...candidate.drive, sha256: '0'.repeat(64) } }),
+      /Drive/);
+  }
+  assert.throws(() => prepareQaDelivery(plan, candidate), /FTPS/);
+});
+
+test('uses the managed heading when an existing XGestión guide already has a title', () => {
+  const { plan, artifacts } = fixture();
+  const { qaManual } = prepareQaDelivery({ ...plan, guide: 'QA manual — Ticket 26025 — Primera iteración\r\n\r\n' + plan.guide }, artifacts);
+  assert.equal((qaManual.match(/^QA Manual\b/gim) ?? []).length, 1);
+  assert.ok(qaManual.includes(plan.guide));
+  assert.throws(() => prepareQaDelivery({ ...plan, guide: 'QA Manual\nQA Manual\n' + plan.guide }, artifacts), /texto plano/);
+});
+
 test('places an LTS client improvement above generic features with a later or missing branch', async () => {
   const f = fixture();
   const plan = { ...f.plan, priorityKind: 'client' };

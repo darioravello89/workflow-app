@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,8 @@ import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { test } from 'node:test';
 import { createLiveXGestion, createXGestionPlanRefresher } from '../../src/WorkflowApp.Runner/live-xgestion.mjs';
+import { createLtsGroupSelector } from '../../src/WorkflowApp.Runner/live-lts-batch.mjs';
+import { advanceLiveDelivery } from '../../src/WorkflowApp.Runner/live-delivery.mjs';
 import { applyVerifiedIntegration, loadVerifiedIntegration, verifiedSyncControls } from '../../src/WorkflowApp.Runner/live-xgestion-integrate.mjs';
 
 const cmd = promisify(execFile);
@@ -122,6 +124,112 @@ test('seals worker files, reconciles a newer LTS commit and resumes after a lost
   assert.equal(await git('status', '--porcelain=v1'), '');
   assert.equal((await createLiveXGestion(options).step({ ...job, inLane: false })).phase, 'delivered');
   assert.deepEqual(calls, ['push', 'first-plan', 'first-plan']);
+});
+
+test('integrates two LTS preparations and preserves both admissions when repairing their unpublished group', async t => {
+  const { options, job, git, calls, name } = await setup(t);
+  const checkout = options.route.checkout;
+  const timestamp = () => createLtsGroupSelector({ stateDir: options.stateDir });
+  options.plan.preparationEvidence = 'e'.repeat(64);
+  options.plan.qa.boardId = id('4');
+  options.plan.release.scope = { owner: 'group-repair-test', targets: {
+    'jar-drive': 'drive-jar', 'jar-ftps': 'ftps-jar', 'installer-drive': 'drive-exe', 'installer-ftps': 'ftps-exe',
+  } };
+  job.card.pendingQaCommentId = null;
+  const create = argument => createLiveXGestion({ ...options, plan: argument, ltsGroups: timestamp() });
+  const first = await create(options.plan).step(job);
+  assert.equal(first.developmentRelease?.developmentRoot, checkout, first.reason);
+  assert.equal(first.stage?.commit, await git('rev-parse', 'HEAD'));
+  assert.deepEqual(calls, ['push']);
+  job.receipt.ltsStage = first.stage;
+
+  const next = structuredClone(job);
+  next.card.cardId = next.prepared.cardId = id('7');
+  next.card.entryActionId = next.prepared.entryActionId = id('8');
+  next.card.ticket++;
+  next.id = next.card.cardId + ':' + next.card.entryActionId;
+  next.prepared.pin = next.receipt.pin = 'second verified preparation';
+  next.prepared.head = first.stage.commit;
+  delete next.receipt.ltsStage;
+  const newerTitle = 'Novedad de la segunda tarjeta';
+  await writeFile(name, JSON.stringify([{ titulo: newerTitle }, ...JSON.parse(await readFile(name, 'utf8'))]) + '\n');
+  await writeFile(join(checkout, 'src/Next.java'), 'class Next {}\n');
+  next.receipt.files = [{ path: novelty, change: ' M', sha256: digest(await readFile(name)) },
+    { path: 'src/Next.java', change: '??', sha256: digest(await readFile(join(checkout, 'src/Next.java'))) }];
+  const plan = { ...options.plan, ...next.card, baseCommit: next.prepared.head, noveltyTitle: newerTitle };
+  const second = await create(plan).step(next);
+  assert.equal(second.stage?.commit, await git('rev-parse', 'HEAD'), second.reason);
+  next.receipt.ltsStage = second.stage;
+  const jobs = [job, next];
+  const lookup = member => jobs.find(item => item.card.cardId === member.cardId);
+  let builds = 0;
+  let failedScope;
+  options.openDelivery = async ({ plan: groupedPlan }) => {
+    builds++;
+    assert.equal(groupedPlan.scope.commit, second.stage.commit);
+    assert.equal(groupedPlan.scope.ltsMembers[0].cardId, next.card.cardId);
+    assert.equal(groupedPlan.qaMembers[0].noveltyTitle, newerTitle);
+    failedScope = groupedPlan.scope;
+    return { step: async () => ({ phase: 'delivery-building' }) };
+  };
+  assert.equal((await create(options.plan).step(job, undefined, lookup, () => jobs)).phase, 'delivery-building');
+  assert.equal((await create(plan).step(next, undefined, lookup, () => jobs)).phase, 'waiting');
+  assert.equal(builds, 1);
+
+  await advanceLiveDelivery({ stateDir: options.stateDir, scope: failedScope, authorize: () => true, provider: {
+    async observe() { return { state: 'absent', safeToRetry: true }; },
+    async apply() {},
+  } });
+  const failed = join(options.stateDir, 'builds', job.card.cardId, job.card.entryActionId);
+  await mkdir(failed, { recursive: true });
+  const ended = spawnSync(process.execPath, ['-e', '']).pid;
+  await writeFile(join(failed, 'phase.json'), JSON.stringify({ ...failedScope, pid: ended, phase: 'blocked', validationFailed: true }));
+  await writeFile(join(checkout, 'src/logic.java'), 'class Example { int corrected; }\n');
+  await git('add', 'src/logic.java');
+  await git('commit', '-m', 'Corregir validación de la tanda');
+  const repaired = await git('rev-parse', 'HEAD');
+  await assert.rejects(options.run(checkout, ['push', 'origin', repaired + ':refs/heads/' + job.card.branch]));
+
+  options.openDelivery = async ({ plan: repairedPlan }) => {
+    assert.deepEqual(repairedPlan.scope, { ...failedScope, commit: repaired });
+    assert.equal(repairedPlan.qa.commit, repaired);
+    assert.equal(repairedPlan.qaMembers[0].commit, repaired);
+    return { step: async () => ({ phase: 'delivery-building' }) };
+  };
+  const retry = { ...options.plan, validationRepairCommit: repaired };
+  const resumed = await create(retry).step(job, undefined, lookup, () => jobs);
+  assert.equal(resumed.phase, 'delivery-building', resumed.reason);
+  assert.equal(resumed.preparedCommit, repaired);
+  const archive = JSON.parse(await readFile(join(failed + '.failed-' + failedScope.commit, 'superseded-delivery.json'), 'utf8'));
+  assert.equal(archive.scope.commit, failedScope.commit);
+  assert.equal(archive.scope.ltsBatchId, failedScope.ltsBatchId);
+});
+
+test('the final LTS admission can publish FTPS after its verified handoff leaves Development', async t => {
+  const { options, job } = await setup(t);
+  options.plan.release.allowedEffects.push('jar-ftps', 'qa-comment');
+  const checks = [];
+  options.selectLtsBatch = async () => ({ scope: { ltsBatchId: 'd'.repeat(64), ltsBatchMode: 'batch-final' },
+    predecessors: [options.plan.baseCommit] });
+  options.openDelivery = async ({ plan, authorize }) => {
+    assert.equal(plan.scope.ltsBatchMode, 'batch-final');
+    return { async step() {
+      checks.push([await authorize('jar-ftps'), await authorize('qa-comment')]);
+      return { phase: 'delivery-publishing' };
+    } };
+  };
+  const delivery = createLiveXGestion(options);
+  assert.equal((await delivery.step(job)).phase, 'delivery-publishing');
+  assert.equal((await delivery.step({ ...job, inLane: false })).phase, 'delivery-publishing');
+  assert.deepEqual(checks, [[true, true], [true, false]]);
+});
+
+test('the final LTS commit must contain each earlier Drive handoff commit', async t => {
+  const { options, job, calls } = await setup(t);
+  options.selectLtsBatch = async () => ({ scope: { ltsBatchId: 'd'.repeat(64), ltsBatchMode: 'batch-final' },
+    predecessors: ['e'.repeat(40)] });
+  assert.equal((await createLiveXGestion(options).step(job)).phase, 'delivery-blocked');
+  assert.equal(calls.includes('push'), false);
 });
 
 test('publishes an initial feature with its exact visual approval and a feature commit', async t => {

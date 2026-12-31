@@ -160,14 +160,19 @@ async function refreshReleaseCheckout(git, route, snapshot) {
     if (fresh.head !== snapshot.head || fresh.upstream !== published || !equalPath(fresh.gitCommonDir, snapshot.gitCommonDir))
       throw new Error();
     if (fresh.head !== published) {
-      await read('merge-base', '--is-ancestor', fresh.head, published);
+      try { await read('merge-base', '--is-ancestor', fresh.head, published); }
+      catch (error) {
+        if (error.code !== 1) throw error;
+        await read('merge-base', '--is-ancestor', published, fresh.head);
+        throw workerError('WORKER_BRANCH_AHEAD', 'La rama tiene commits locales pendientes de publicación.');
+      }
       await read('merge', '--ff-only', '--no-autostash', published);
     }
     const updated = await repoSnapshot(git, route, true);
     if (updated.head !== published) throw new Error();
     return updated;
   } catch (error) {
-    if (error.code === 'WORKER_CHECKOUT_DIRTY') throw error;
+    if (error.code === 'WORKER_CHECKOUT_DIRTY' || error.code === 'WORKER_BRANCH_AHEAD') throw error;
     throw workerError('WORKER_UPSTREAM_CHANGED', 'La copia de desarrollo no se pudo actualizar por fast-forward al remoto publicado.');
   }
 }
@@ -1249,6 +1254,35 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
     return run({ card, jobId, prepared, continuation: { previous, files, response } });
   }
 
+  async function verifyUnsealedCompletedDelivery(job, delivery, authorize) {
+    const { prepared, resource } = job;
+    if (!prepared || prepared.repository !== 'darioravello89/xgestion2' || !isAbsolute(resource ?? '') ||
+        !isAbsolute(prepared.checkout ?? '') || !equalPath(resource, prepared.checkout) ||
+        delivery.cardId !== prepared.cardId || delivery.entryActionId !== prepared.entryActionId ||
+        delivery.qaCommentId !== (prepared.pendingQaCommentId ?? null) || delivery.branch !== prepared.branch ||
+        !shaPattern.test(prepared.head ?? '') || prepared.upstream !== prepared.head) return false;
+    const { pin, ...identity } = prepared;
+    if (sha256(JSON.stringify(identity)) !== pin) return false;
+    const directory = jobPath(prepared.jobId);
+    if (!await verifyDirectory(root) || !await verifyDirectory(directory)) return false;
+    const readPrivate = async name => parseRunBytes(await readPrivateRunBytes(join(directory, name)));
+    const [intent, child, session, exit, output] = await Promise.all(
+      ['intent.json', 'process.json', 'session.json', 'exit.json', 'agent-result.json'].map(readPrivate));
+    if (intent?.jobId !== prepared.jobId || [intent, child, session, exit].some(record => record?.pin !== pin) ||
+        exit.completed !== false || exit.code !== 0 || Object.hasOwn(exit, 'resultSha256') ||
+        !uuid.test(exit.sessionId ?? '') || exit.sessionId !== session.sessionId || processStatus(child.pid) !== 'ended' ||
+        !['approval_wait', 'blocked'].includes(output?.outcome) || !Array.isArray(output.files) || output.files.length ||
+        await readJson(join(directory, 'receipt.json'), missing) !== missing) return false;
+
+    const build = await completedBuild(resource, delivery);
+    if (!build || build.buildCheckoutReleased !== true || !equalPath(build.developmentRoot, resource)) return false;
+    const current = await repoSnapshot(git, prepared, true);
+    if (!isAbsolute(prepared.gitCommonDir ?? '') || !equalPath(current.gitCommonDir, prepared.gitCommonDir)) return false;
+    await git(resource, ['merge-base', '--is-ancestor', prepared.head, delivery.commit]);
+    await git(resource, ['merge-base', '--is-ancestor', delivery.commit, current.head]);
+    return await authorize() && !(await git(resource, ['status', '--porcelain=v1', '--untracked-files=all']));
+  }
+
   return { prepare, run, inspect, prepareBackendContinuation, runBackendContinuation,
     async archiveExitedPartial(job, authorize) {
       const directory = jobPath(job.prepared?.jobId);
@@ -1256,6 +1290,8 @@ export function createHeadlessWorker({ codex, runsDir, git = localGit, execute =
       return archiveExitedPartialCheckout({ job, archive: join(directory, 'exited-partial-candidate'), inspect, git, authorize });
     },
     async verifyCompletedDelivery(job, delivery, authorize) {
+      if (job.phase === 'uncertain' && job.receipt === null)
+        return verifyUnsealedCompletedDelivery(job, delivery, authorize);
       if (await verifyCompletedCheckout({ job, delivery, git })) return true;
       const directory = jobPath(job.prepared?.jobId);
       if (!await verifyDirectory(directory)) return false;

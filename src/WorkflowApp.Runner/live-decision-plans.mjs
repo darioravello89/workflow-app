@@ -28,10 +28,11 @@ export async function loadLiveDecisionPlans(stateDir, names = []) {
   const decisions = [];
   for (const file of names) {
     const bytes = await readPrivate(root, file, 64 * 1024);
-    const { cardId, entryActionId, workerPin, title, summary, flow, dataChanges, prototype, preparedFilesSha256 } =
+    const { cardId, entryActionId, workerPin, title, summary, flow, dataChanges, prototype, preparedFilesSha256, revision } =
       JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
     if (![cardId, entryActionId].every(id => typeof id === 'string' && trelloId.test(id)) ||
         typeof workerPin !== 'string' || !sha256.test(workerPin) ||
+        (revision !== undefined && (!Number.isSafeInteger(revision) || revision < 1 || revision > 9999)) ||
         (preparedFilesSha256 !== undefined && (typeof preparedFilesSha256 !== 'string' || !sha256.test(preparedFilesSha256))) ||
         ![[title, 180], [summary, 3000], [flow, 2000], [dataChanges, 2000]].every(([value, limit]) =>
           typeof value === 'string' && value.trim().length > 0 && value.trim().length <= limit && !value.includes('\0')))
@@ -53,6 +54,7 @@ export async function loadLiveDecisionPlans(stateDir, names = []) {
       images.push({ name: prototype.file, mimeType: 'image/png', sha256: prototype.sha256, base64: png.toString('base64') });
     }
     decisions.push({ cardId, entryActionId, workerPin, title, summary, flow, dataChanges, images,
+      ...(revision !== undefined && { revision }),
       ...(preparedFilesSha256 !== undefined && { preparedFilesSha256 }) });
   }
   return decisions;

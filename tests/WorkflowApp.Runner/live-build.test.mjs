@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
-import { createXGestionBuild, runXGestionBuild } from '../../src/WorkflowApp.Runner/live-build.mjs';
+import { createXGestionBuild, pinXGestionBuildTools, runXGestionBuild } from '../../src/WorkflowApp.Runner/live-build.mjs';
 
 const scope = {
   cardId: '1'.repeat(24), entryActionId: '2'.repeat(24), qaCommentId: '3'.repeat(24),
@@ -46,7 +46,7 @@ async function fixture(t, { corrupt = false, stop = false, buildScope = scope, o
       }
       assert.equal(cwd, repoRoot);
       assert.deepEqual(command.slice(3), [file, ...args, '-TestMode', 'auto']);
-      await onFat();
+      await onFat(log);
       await mkdir(join(repoRoot, 'dist'), { recursive: true });
       await mkdir(evidence, { recursive: true });
       await writeFile(jar, Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x01]));
@@ -159,6 +159,87 @@ test('uses the authorized alternate worktree once after a verified reservation c
   await recovered.apply('jar-seal', scope);
   assert.equal(calls.filter(command => command.includes('prepare')).length, 2);
   assert.equal(calls.filter(command => command.includes('-NoCopy')).length, 1);
+});
+
+test('passes two occupied copies and resumes the frozen delivery once in the next authorized worktree', async t => {
+  const rejected = new Error('XGESTION_BUILD_COMMAND_FAILED');
+  const { calls, options, root } = await fixture(t, { async onPrepare(input, log) {
+    if (!input.buildRoot || input.buildRoot === join(root, 'busy')) {
+      await writeFile(log, '{"code":"BUILD_WORKTREE_BUSY","message":"La copia está reservada a otra entrega."}\n');
+      throw rejected;
+    }
+    assert.equal(input.buildRoot, join(root, 'build'));
+  } });
+  const old = { ...options, retryBuildRoot: join(root, 'busy'), processEnded: () => true };
+  await assert.rejects(createXGestionBuild(old).apply('jar-seal', scope), /COMMAND_FAILED/);
+  await assert.rejects(createXGestionBuild(old).apply('jar-seal', scope), /COMMAND_FAILED/);
+  assert.equal((await createXGestionBuild(old).buildProgress(scope)).reason, 'BUILD_WORKTREE_BUSY');
+  const settings = { ...old, retryBuildRoots: [join(root, 'build')] };
+  const resumed = createXGestionBuild(settings);
+  assert.deepEqual(await resumed.observe('jar-seal', scope), { state: 'absent', safeToRetry: true });
+  await resumed.apply('jar-seal', scope);
+  const result = await createXGestionBuild(settings).observe('jar-seal', scope);
+  assert.equal(result.state, 'applied');
+  assert.equal(result.receipt.buildRoot, join(root, 'build'));
+  assert.equal(result.receipt.commit, scope.commit);
+  await resumed.apply('jar-seal', scope);
+  assert.equal(calls.filter(command => command.includes('prepare')).length, 3);
+  assert.equal(calls.filter(command => command.includes('-NoCopy')).length, 1);
+});
+
+test('recovers once when the toolchain changes during validation of the alternate worktree', async t => {
+  const rejected = new Error('XGESTION_BUILD_COMMAND_FAILED');
+  let validationRuns = 0;
+  const { options, root } = await fixture(t, {
+    async onPrepare(input, log) {
+      if (!input.buildRoot) {
+        await writeFile(log, '{"code":"BUILD_WORKTREE_BUSY","message":"La copia está reservada a otra entrega."}\n');
+        throw rejected;
+      }
+    },
+    async onFat(log) {
+      if (++validationRuns === 1) {
+        await writeFile(log, '{"code":"VALIDATION_CHANGED","message":"Los insumos cambiaron durante las pruebas."}\n');
+        throw rejected;
+      }
+    },
+  });
+  const worker = createXGestionBuild({ ...options, retryBuildRoot: join(root, 'build'), processEnded: () => true });
+  await assert.rejects(worker.apply('jar-seal', scope), /COMMAND_FAILED/);
+  await assert.rejects(worker.apply('jar-seal', scope), /COMMAND_FAILED/);
+  assert.deepEqual(await worker.observe('jar-seal', scope), { state: 'absent', safeToRetry: true });
+  await worker.apply('jar-seal', scope);
+  const result = await worker.observe('jar-seal', scope);
+  assert.equal(result.state, 'applied');
+  assert.equal(result.receipt.buildRoot, join(root, 'build'));
+  assert.equal(validationRuns, 2);
+  await worker.apply('jar-seal', scope);
+  assert.equal(validationRuns, 2);
+});
+
+test('keeps the validator and Ant configuration fixed if the shared checkout changes', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'workflow-toolchain-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, 'shared', 'mcp', 'workflow');
+  await mkdir(join(source, 'src'), { recursive: true });
+  await mkdir(join(source, 'scripts'));
+  await mkdir(join(source, 'validation'));
+  const entry = join(source, 'workflow.ps1');
+  const helper = join(source, 'src', 'build-worktree.mjs');
+  await writeFile(entry, 'shared wrapper');
+  await writeFile(helper, 'before');
+  await writeFile(join(source, 'validation', 'catalog.json'), '{}');
+  await writeFile(join(source, 'scripts', 'validation-ant.ps1'), 'ant controls');
+  await writeFile(join(source, '.env.local'), 'private fixture');
+  const initial = await pinXGestionBuildTools(entry);
+  assert.equal(initial, await pinXGestionBuildTools(entry));
+  assert.equal(resolve(dirname(initial), '../../..'), root);
+  await assert.rejects(readFile(join(dirname(initial), '.env.local')), { code: 'ENOENT' });
+  await writeFile(helper, 'after');
+  const next = await pinXGestionBuildTools(entry);
+  assert.notEqual(next, initial);
+  assert.equal(await readFile(join(dirname(initial), 'src', 'build-worktree.mjs'), 'utf8'), 'before');
+  assert.equal(await readFile(join(dirname(next), 'src', 'build-worktree.mjs'), 'utf8'), 'after');
 });
 
 test('rejects a zero-test validation receipt and keeps the build reserved', async t => {

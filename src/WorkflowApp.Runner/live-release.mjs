@@ -67,7 +67,10 @@ async function buildEvidence(proof, scope) {
       validation.summary?.failures !== 0 || validation.summary?.errors !== 0 || !(validation.summary?.executed > 0) ||
       captured.kind !== 'xsoft-build-worktree-v1' || captured.owner !== scope.owner ||
       captured.commit !== scope.commit || captured.branch !== scope.branch ||
-      captured.repoRoot !== validation.snapshot.repoRoot) return null;
+      captured.repoRoot !== validation.snapshot.repoRoot ||
+      (Array.isArray(scope.ltsMembers) && captured.publishedSnapshot !== true) ||
+      (scope.ltsBatchMode === 'drive-qa' &&
+        (captured.deliveryMode !== 'drive-qa' || captured.buildCheckoutReleased !== true))) return null;
   return captured.repoRoot;
 }
 
@@ -84,7 +87,7 @@ export async function createReceiptProvider(directory, adapters = {}) {
   };
   return {
     async observe(step, scope, evidence) {
-      const proof = await readReceipt(root, receiptFile[step]);
+      const proof = receiptFile[step] && await readReceipt(root, receiptFile[step]);
       if (step.endsWith('-seal') && proof && await verifyLocalArtifact(root, proof, scope, step, seen)) {
         if (step === 'jar-seal') {
           const buildRoot = await buildEvidence(proof, scope);
@@ -135,18 +138,23 @@ export async function createReceiptProvider(directory, adapters = {}) {
   };
 }
 
-function report(outcome, awaitChrome, build) {
+function report(outcome, awaitChrome, build, scope) {
   const state = new Map(outcome.operations.map(op => [op.step, op.verified]));
   if (outcome.complete) return { phase: 'delivered', reason: null, next: 'QA debe verificar la entrega.' };
   if (outcome.runtimeCopyPending) return { phase: 'delivery-blocked',
     reason: 'Falta guardar el JAR verificado y su recibo en C:\\XGESTION2.',
     next: 'Reintentar la copia local con los mismos recibos de Drive y FTPS.' };
+  if (outcome.qaVerified && (scope.ltsBatchMode === 'batch-final' || scope.qaFirst) && !state.get('jar-ftps'))
+    return { phase: 'delivery-publishing', reason: null, next: 'Verificar el JAR de la entrega en FTPS.' };
   if (outcome.qaVerified) return { phase: 'post-qa-installer', reason: null, next: 'Sellar y verificar el instalador de la misma entrega.' };
   if (!state.get('jar-seal')) {
     if (build?.phase === 'freeze') return { phase: 'delivery-checking', reason: null, updatedAt: build.startedAt,
       next: 'Verificar la copia de compilación para este commit antes de generar el FAT JAR.' };
     if (build?.phase === 'fat_running') return { phase: 'delivery-building', reason: null, updatedAt: build.startedAt,
       next: 'Terminar el FAT JAR y verificar sus pruebas y SHA.' };
+    if (build?.reason === 'BUILD_WORKTREE_BUSY') return { phase: 'delivery-build',
+      reason: 'La copia de compilación está reservada por otra entrega.',
+      next: 'Comprobar las copias alternativas autorizadas para continuar con el mismo commit.', updatedAt: build.startedAt };
     if (build?.phase === 'blocked') return { phase: 'delivery-build',
       reason: build.validationFailed ? 'Falló la validación local del FAT JAR.' : 'La compilación terminó sin un JAR verificado.',
       next: 'Revisar el log y los recibos del intento de compilación.', updatedAt: build.startedAt };
@@ -170,7 +178,7 @@ export async function openLiveRelease({ stateDir, plan, adapters = {}, authorize
       const [build, developmentRelease] = await Promise.all([
         provider.buildProgress(plan.scope), provider.developmentRelease(plan.scope),
       ]);
-      return { ...report(outcome, provider.awaitChrome, build), developmentRelease };
+      return { ...report(outcome, provider.awaitChrome, build, plan.scope), developmentRelease, timing: outcome.timing };
     },
   };
 }

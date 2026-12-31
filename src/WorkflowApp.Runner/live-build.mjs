@@ -1,8 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createReadStream } from 'node:fs';
-import { copyFile, link, lstat, mkdir, open, readFile, realpath, rename, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { copyFile, link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const modulePath = fileURLToPath(import.meta.url);
@@ -10,14 +10,39 @@ const trelloId = /^[a-f0-9]{24}$/;
 const gitSha = /^[a-f0-9]{40}$/;
 const releaseBranch = /^release\/(\d{3})(-lts)?$/;
 const ownerPattern = /^[a-z0-9][a-z0-9_-]{1,80}$/;
+const validationExit = /^\s*\{"code":"VALIDATION_(?:NATIVE_FAILED|CHANGED)",/m;
+const changedInputs = /^\s*\{"code":"VALIDATION_CHANGED",/m;
+const maxRetryWorktrees = 3;
+const validationRetry = 'validation-retry';
+const worktreeRetryName = index => index === 1 ? 'worktree-retry' : `worktree-retry-${index}`;
+export const buildAttemptDirectories = Object.freeze(['', validationRetry,
+  ...Array.from({ length: maxRetryWorktrees }, (_, index) => {
+    const folder = worktreeRetryName(index + 1);
+    return [folder, join(folder, validationRetry)];
+  }).flat(),
+]);
 
 function identity(scope) {
-  const { cardId, entryActionId, qaCommentId, owner, branch, commit } = scope;
+  const { cardId, entryActionId, qaCommentId, owner, branch, commit, ltsBatchId, ltsBatchMode } = scope;
   if (![cardId, entryActionId].every(value => trelloId.test(value ?? '')) ||
       (qaCommentId !== null && !trelloId.test(qaCommentId ?? '')) ||
       !ownerPattern.test(owner ?? '') || !releaseBranch.test(branch ?? '') || !gitSha.test(commit ?? ''))
     throw new Error('XGESTION_BUILD_SCOPE_INVALID');
-  return { cardId, entryActionId, qaCommentId, owner, branch, commit };
+  const batched = ltsBatchId !== undefined || ltsBatchMode !== undefined;
+  const publishedSnapshot = scope.publishedSnapshot === true || Array.isArray(scope.ltsMembers);
+  if (batched && (branch !== 'release/189-lts' || !/^[a-f0-9]{64}$/.test(ltsBatchId ?? '') ||
+    !['drive-qa', 'batch-final'].includes(ltsBatchMode))) throw new Error('XGESTION_BUILD_SCOPE_INVALID');
+  if (publishedSnapshot && ltsBatchMode !== 'batch-final') throw new Error('XGESTION_BUILD_SCOPE_INVALID');
+  return { cardId, entryActionId, qaCommentId, owner, branch, commit, ...(batched && { ltsBatchId, ltsBatchMode }),
+    ...(publishedSnapshot && { publishedSnapshot: true }) };
+}
+
+const driveOnly = scope => scope.ltsBatchMode === 'drive-qa';
+
+function preparation(scope, developmentRoot, buildRoot) {
+  return { repoId: 'xgestion', developmentRoot, owner: scope.owner, branch: scope.branch, commit: scope.commit,
+    ...(driveOnly(scope) && { deliveryMode: 'drive-qa' }), ...(scope.publishedSnapshot && { publishedSnapshot: true }),
+    ...(buildRoot && { buildRoot }) };
 }
 
 function absolute(path) {
@@ -96,6 +121,8 @@ function marker(output, name) {
 function verifyReservation(snapshot, scope, developmentRoot) {
   if (snapshot.kind !== 'xsoft-build-worktree-v1' || snapshot.repoId !== 'xgestion' ||
       snapshot.owner !== scope.owner || snapshot.commit !== scope.commit || snapshot.branch !== scope.branch ||
+      snapshot.deliveryMode !== (driveOnly(scope) ? 'drive-qa' : undefined) ||
+      snapshot.publishedSnapshot !== scope.publishedSnapshot ||
       snapshot.buildCheckoutReleased !== false || snapshot.developmentCheckoutReleased !== true ||
       !samePath(snapshot.developmentRoot, developmentRoot))
     throw new Error('XGESTION_BUILD_RESERVATION_INVALID');
@@ -141,6 +168,64 @@ function childEnvironment(config) {
   return env;
 }
 
+// Keep the version at the same directory depth as xsoft-skills/mcp/workflow,
+// so the selector still finds the shared QA catalogue beside xsoft-skills.
+export async function pinXGestionBuildTools(workflowScript) {
+  if (basename(workflowScript) !== 'workflow.ps1') throw new Error('XGESTION_BUILD_TOOLCHAIN_INVALID');
+  const source = await realpath(dirname(workflowScript));
+  const pool = resolve(source, '../../..', '.workflowapp-build-tools');
+  const permitted = new Map([['src', /\.mjs$/], ['scripts', /\.(?:ps1|mjs|xml)$/], ['validation', /\.(?:cjs|json)$/]]);
+  async function list(root, folder, pattern) {
+    const path = join(root, folder);
+    if (!samePath(path, await realpath(path))) throw new Error('XGESTION_BUILD_TOOLCHAIN_INVALID');
+    const paths = [];
+    for (const entry of await readdir(path, { withFileTypes: true })) {
+      if (entry.isDirectory()) paths.push(...await list(root, join(folder, entry.name), pattern));
+      else if (pattern.test(entry.name)) paths.push(join(folder, entry.name));
+    }
+    return paths;
+  }
+  async function read(root) {
+    const names = ['workflow.ps1', ...(await Promise.all([...permitted].map(([folder, pattern]) => list(root, folder, pattern)))).flat()].sort();
+    const sources = new Map(await Promise.all(names.map(async name => {
+      const file = join(root, name);
+      const stat = await regularFile(file);
+      if (stat.size > 4 * 1024 * 1024 || !samePath(file, await realpath(file))) throw new Error('XGESTION_BUILD_TOOLCHAIN_INVALID');
+      return [name, await readFile(file)];
+    })));
+    const digest = createHash('sha256');
+    for (const [name, bytes] of sources) digest.update(JSON.stringify([name, bytes.length])).update(bytes);
+    return { sources, version: digest.digest('hex') };
+  }
+  const snapshot = await read(source);
+  if ((await read(source)).version !== snapshot.version) throw new Error('XGESTION_BUILD_TOOLCHAIN_CHANGED');
+  await mkdir(pool, { recursive: true, mode: 0o700 });
+  if (!samePath(pool, await realpath(pool))) throw new Error('XGESTION_BUILD_TOOLCHAIN_INVALID');
+  const version = join(pool, snapshot.version);
+  const frozen = join(version, 'workflow');
+  let existing;
+  try { existing = await realpath(frozen); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (!existing) {
+    const pending = await mkdtemp(join(pool, '.pending-'));
+    try {
+      const dir = join(pending, 'workflow');
+      for (const folder of permitted.keys()) await mkdir(join(dir, folder), { recursive: true, mode: 0o700 });
+      for (const [name, bytes] of snapshot.sources) {
+        const target = join(dir, name);
+        await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+        await writeFile(target, bytes, { flag: 'wx', mode: 0o600 });
+      }
+      try { await rename(pending, version); }
+      catch (error) { if (!samePath(frozen, await realpath(frozen))) throw error; }
+    } finally {
+      if (isWithin(pool, pending)) await rm(pending, { recursive: true, force: true });
+    }
+  }
+  if (!samePath(frozen, await realpath(frozen)) || (await read(frozen)).version !== snapshot.version)
+    throw new Error('XGESTION_BUILD_TOOLCHAIN_INVALID');
+  return join(frozen, 'workflow.ps1');
+}
+
 async function executeScript(executable, args, cwd, log, env) {
   const handle = await open(log, 'a', 0o600);
   try {
@@ -169,8 +254,7 @@ async function executeScript(executable, args, cwd, log, env) {
         await logWrite;
         if (code === 0 && !exceeded && !writeError) done(output);
         else fail(Object.assign(new Error('XGESTION_BUILD_COMMAND_FAILED'), {
-          validationFailed: code === 1 && !exceeded && !writeError &&
-            /^\s*\{"code":"VALIDATION_NATIVE_FAILED",/m.test(output + '\n' + stderrTail),
+          validationFailed: code === 1 && !exceeded && !writeError && validationExit.test(output + '\n' + stderrTail),
         }));
       });
     });
@@ -178,7 +262,7 @@ async function executeScript(executable, args, cwd, log, env) {
 }
 
 export async function runXGestionBuild(config, directory, execute = executeScript) {
-  const { scope, powershell, workflowScript, developmentRoot, validationRoot, buildRoot: requestedRoot } = config;
+  const { scope, powershell, developmentRoot, validationRoot, buildRoot: requestedRoot } = config;
   if (JSON.stringify(await readJson(config.claim)) !== JSON.stringify(scope))
     throw new Error('XGESTION_BUILD_COMMIT_OWNED');
   try {
@@ -194,11 +278,11 @@ export async function runXGestionBuild(config, directory, execute = executeScrip
   let validating = false;
   try {
     const prefix = ['-NoProfile', '-NonInteractive', '-File'];
-    const env = childEnvironment(config);
+    const workflowScript = execute === executeScript ? await pinXGestionBuildTools(config.workflowScript) : config.workflowScript;
+    const env = childEnvironment({ ...config, workflowScript });
     const run = (file, args, cwd) => execute(powershell, [...prefix, file, ...args], cwd, log, env);
     const prepareInput = join(directory, 'prepare.json');
-    await writeExclusive(prepareInput, { repoId: 'xgestion', developmentRoot, owner: scope.owner,
-      branch: scope.branch, commit: scope.commit, ...(requestedRoot && { buildRoot: requestedRoot }) });
+    await writeExclusive(prepareInput, preparation(scope, developmentRoot, requestedRoot));
     await update('freeze');
     const invoke = (operation, input) => run(workflowScript, ['build-worktree', operation, '--input', input], developmentRoot);
     const prepared = JSON.parse(await invoke('prepare', prepareInput));
@@ -253,7 +337,7 @@ export async function runXGestionBuild(config, directory, execute = executeScrip
       throw new Error('XGESTION_BUILD_VALIDATION_CAPTURE_MISMATCH');
     const sealed = { ...scope, ...jarProof, path, buildRoot,
       snapshot: receipt, validationReceipt, validationProof: await fingerprint(validationReceipt),
-      buildCheckoutReserved: true, installerPending: suffix === '-lts', capturedAt: new Date().toISOString() };
+      buildCheckoutReserved: true, installerPending: suffix === '-lts' && !driveOnly(scope), capturedAt: new Date().toISOString() };
     await writeExclusive(join(directory, 'sealed.json'), sealed);
     if (sealed.installerPending) {
       await update('jar_sealed', { buildCheckoutReserved: true });
@@ -293,11 +377,13 @@ function buildProcessEnded(pid) {
   catch (error) { return error.code === 'ESRCH'; }
 }
 
-export function createXGestionBuild({ stateDir, route, powershell, workflowScript, validationRoot, javaHome, retryBuildRoot,
+export function createXGestionBuild({ stateDir, route, powershell, workflowScript, validationRoot, javaHome, retryBuildRoot, retryBuildRoots = [],
   launch = launchBuild, processEnded = buildProcessEnded }) {
   const state = absolute(stateDir);
-  const alternate = retryBuildRoot === undefined ? null : absolute(retryBuildRoot);
-  if (alternate && (samePath(alternate, state) || isWithin(state, alternate) || isWithin(alternate, state)))
+  if (!Array.isArray(retryBuildRoots)) throw new Error('XGESTION_BUILD_ISOLATION_INVALID');
+  const alternates = [...(retryBuildRoot === undefined ? [] : [retryBuildRoot]), ...retryBuildRoots].map(absolute);
+  if (alternates.length > maxRetryWorktrees || alternates.some((path, index) => samePath(path, state) ||
+      isWithin(state, path) || isWithin(path, state) || alternates.slice(0, index).some(other => samePath(other, path))))
     throw new Error('XGESTION_BUILD_ISOLATION_INVALID');
   const paths = { powershell: absolute(powershell), workflowScript: absolute(workflowScript),
     validationRoot: absolute(validationRoot), ...(javaHome && { javaHome: absolute(javaHome) }) };
@@ -305,19 +391,26 @@ export function createXGestionBuild({ stateDir, route, powershell, workflowScrip
   const claims = join(state, 'commit-claims');
   const claimPath = scope => join(claims, `${createHash('sha256').update(JSON.stringify([scope.branch, scope.commit])).digest('hex')}.json`);
   const matches = (proof, scope) => Boolean(proof && Object.entries(scope).every(([key, value]) => proof[key] === value));
-  const retryPath = directory => join(directory, 'validation-retry');
-  const worktreeRetryPath = directory => join(directory, 'worktree-retry');
-  const alternateIntent = intent => ({ ...intent, buildRoot: alternate });
+  const retryPath = directory => join(directory, validationRetry);
+  const worktreeAttempts = directory => [directory, ...alternates.map((_, index) => join(directory, worktreeRetryName(index + 1)))];
+  const attemptConfig = (directory, active, intent) => {
+    const index = worktreeAttempts(directory).findLastIndex(path => samePath(path, active) || isWithin(path, active));
+    return index > 0 ? { ...intent, buildRoot: alternates[index - 1] } : intent;
+  };
   async function activeAttempt(directory, intent) {
-    const attempts = [
-      { path: retryPath(directory), config: intent },
-      { path: worktreeRetryPath(directory), config: alternate && alternateIntent(intent) },
-    ];
+    const roots = worktreeAttempts(directory);
+    const attempts = buildAttemptDirectories.slice(1).map((name, index) => {
+      const worktreeIndex = Math.floor((index + 1) / 2);
+      const root = roots[worktreeIndex];
+      const path = join(directory, name);
+      return { path, prior: (index + 1) % 2 ? root : roots[worktreeIndex - 1],
+        config: root && attemptConfig(directory, path, intent) };
+    });
     let active = directory;
-    for (const { path, config } of attempts) {
+    for (const { path, prior, config } of attempts) {
       const saved = await readJson(join(path, 'intent.json'));
       if (!saved) continue;
-      if (active !== directory || !config || JSON.stringify(saved) !== JSON.stringify(config) || !samePath(await realpath(path), path))
+      if (active !== prior || !config || JSON.stringify(saved) !== JSON.stringify(config) || !samePath(await realpath(path), path))
         throw new Error('XGESTION_BUILD_SCOPE_CHANGED');
       active = path;
     }
@@ -328,19 +421,28 @@ export function createXGestionBuild({ stateDir, route, powershell, workflowScrip
     if (!matches(phase, scope) || phase.phase !== 'blocked' || phase.reason !== 'XGESTION_BUILD_COMMAND_FAILED' ||
         phase.pid !== claim?.pid || !processEnded(phase.pid)) return null;
     const proof = await readJson(join(directory, 'build-verified-before.json'));
-    if (phase.validationFailed === true) {
+    const log = join(directory, 'build.log');
+    const oldChanged = proof && !phase.validationFailed && (await regularFile(log)).size <= 4 * 1024 * 1024 &&
+      changedInputs.test(await readFile(log, 'utf8'));
+    if (phase.validationFailed === true || oldChanged) {
       verifyReservation(proof ?? {}, scope, intent.developmentRoot);
       return 'validation';
     }
-    if (!alternate || proof || await readJson(join(directory, 'verify.json'))) return null;
+    if (proof || await readJson(join(directory, 'verify.json'))) return null;
     const prepare = await readJson(join(directory, 'prepare.json'));
-    const expected = { repoId: 'xgestion', developmentRoot: intent.developmentRoot,
-      owner: scope.owner, branch: scope.branch, commit: scope.commit };
+    const expected = preparation(scope, intent.developmentRoot, intent.buildRoot);
     if (JSON.stringify(prepare) !== JSON.stringify(expected)) return null;
-    const log = join(directory, 'build.log');
     if ((await regularFile(log)).size > 1024) return null;
     const result = JSON.parse((await readFile(log, 'utf8')).trim());
     return result?.code === 'BUILD_WORKTREE_BUSY' ? 'worktree' : null;
+  }
+  async function nextAttempt(directory, active, scope, claim, config) {
+    const roots = worktreeAttempts(directory);
+    const index = roots.findIndex(path => samePath(path, active));
+    if (index === -1) return null;
+    const kind = await retryKind(active, scope, claim, attemptConfig(directory, active, config));
+    if (kind === 'validation') return retryPath(active);
+    return kind === 'worktree' ? roots[index + 1] ?? null : null;
   }
   let launching;
   return {
@@ -369,8 +471,12 @@ export function createXGestionBuild({ stateDir, route, powershell, workflowScrip
         const phase = observed ?? launching;
         if (!matches(phase, scope) ||
             !Number.isSafeInteger(phase.pid) || phase.pid < 1 || !Number.isFinite(Date.parse(phase.recordedAt))) return null;
-        if (phase.phase === 'blocked') return { phase: phase.phase, startedAt: phase.recordedAt, reason: phase.reason,
-          validationFailed: phase.validationFailed === true };
+        if (phase.phase === 'blocked') {
+          const claim = await readJson(join(active, 'host-claim.json'));
+          const cause = await retryKind(active, scope, claim, attemptConfig(directory, active, intent));
+          return { phase: phase.phase, startedAt: phase.recordedAt,
+            reason: cause === 'worktree' ? 'BUILD_WORKTREE_BUSY' : phase.reason, validationFailed: phase.validationFailed === true };
+        }
         if (!['freeze', 'fat_running'].includes(phase.phase)) return null;
         if (!observed && Date.now() - Date.parse(phase.recordedAt) > 15_000) return null;
         process.kill(phase.pid, 0);
@@ -393,7 +499,7 @@ export function createXGestionBuild({ stateDir, route, powershell, workflowScrip
         const receipt = await readJson(join(active, 'sealed.json'));
         if (!receipt) {
           const claimed = await readJson(join(active, 'host-claim.json'));
-          return !claimed || samePath(active, directory) && await retryKind(directory, scope, claimed, intent)
+          return !claimed || await nextAttempt(directory, active, scope, claimed, intent)
             ? { state: 'absent', safeToRetry: true } : { state: 'unknown' };
         }
         const [, version, suffix = ''] = scope.branch.match(releaseBranch);
@@ -404,7 +510,9 @@ export function createXGestionBuild({ stateDir, route, powershell, workflowScrip
             !digestMatches(await fingerprint(receipt.validationReceipt), receipt.validationProof ?? {}))
           return { state: 'unknown' };
         const released = receipt.installerPending ? null : await readJson(join(active, 'released.json'));
-        return { state: 'applied', receipt: { ...receipt, buildCheckoutReserved: !confirmsRelease(released, receipt) } };
+        const buildCheckoutReserved = !confirmsRelease(released, receipt);
+        if (driveOnly(scope) && (receipt.installerPending || buildCheckoutReserved)) return { state: 'unknown' };
+        return { state: 'applied', receipt: { ...receipt, buildCheckoutReserved } };
       } catch { return { state: 'unknown' }; }
     },
     async apply(step, input) {
@@ -436,19 +544,19 @@ export function createXGestionBuild({ stateDir, route, powershell, workflowScrip
       let active = await activeAttempt(directory, config);
       const claimed = await readJson(join(active, 'host-claim.json'));
       if (claimed) {
-        if (!samePath(active, directory) || await readJson(join(directory, 'sealed.json'))) return;
-        const retry = await retryKind(directory, scope, claimed, config);
-        if (!retry) return;
-        active = retry === 'worktree' ? worktreeRetryPath(directory) : retryPath(directory);
+        if (await readJson(join(active, 'sealed.json'))) return;
+        const next = await nextAttempt(directory, active, scope, claimed, config);
+        if (!next) return;
+        active = next;
         await mkdir(active, { recursive: true, mode: 0o700 });
         if (!samePath(await realpath(active), active)) throw new Error('XGESTION_BUILD_STATE_INVALID');
-        try { await writeExclusive(join(active, 'intent.json'), retry === 'worktree' ? alternateIntent(config) : config); }
+        try { await writeExclusive(join(active, 'intent.json'), attemptConfig(directory, active, config)); }
         catch (error) { if (error.code !== 'EEXIST') throw error; }
         active = await activeAttempt(directory, config);
       }
       // Only the helper that creates the attempt's host claim can run FAT.
       if (await readJson(join(active, 'host-claim.json'))) return;
-      const pid = await launch(samePath(active, worktreeRetryPath(directory)) ? alternateIntent(config) : config, active);
+      const pid = await launch(attemptConfig(directory, active, config), active);
       if (Number.isSafeInteger(pid) && pid > 0)
         launching = { ...scope, phase: 'freeze', pid, recordedAt: new Date().toISOString() };
     },

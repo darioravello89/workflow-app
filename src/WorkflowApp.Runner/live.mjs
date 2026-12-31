@@ -15,12 +15,13 @@ import { createHeadlessWorker, resolveCodexExecutable } from './live-worker.mjs'
 import { loadBackendEvidenceResumes } from './live-backend-evidence.mjs';
 import { loadLocalRepairAdoptions } from './live-local-repair.mjs';
 import { openLiveRelease } from './live-release.mjs';
-import { readLatestPublishedJars } from './live-delivery.mjs';
+import { readDeliveryTimings, readLatestPublishedJars } from './live-delivery.mjs';
 import { releaseAdapters } from './live-release-adapters.mjs';
 import { createLivePortal } from './live-portal.mjs';
 import { createPortalPublisher } from './live-portal-publish.mjs';
 import { createLiveXGestion, createXGestionPlanRefresher } from './live-xgestion.mjs';
 import { createPlanFallback, matchesPlanEvidence } from './live-xgestion-plan.mjs';
+import { createLtsBatchSelector, createLtsGroupSelector } from './live-lts-batch.mjs';
 import { createBackendPdfRecovery, createLiveBackend, readBackendPlan } from './live-backend.mjs';
 import { createBackendQaSteps } from './live-backend-qa.mjs';
 import { createManagedQaProvider, createQaEvidenceRequest } from './live-qa.mjs';
@@ -50,11 +51,15 @@ function readQueuePolicy(value) {
 
 async function run() {
   if (process.platform !== 'win32' || flags.size > 1 ||
-      [...flags].some(flag => !['--once', '--verify-configuration', '--published-jars'].includes(flag)) || !process.env.SystemRoot)
+      [...flags].some(flag => !['--once', '--verify-configuration', '--published-jars', '--delivery-times'].includes(flag)) || !process.env.SystemRoot)
     throw new Error('LIVE_UNSUPPORTED_HOST');
   const stateDir = await realpath(join(local, 'live'));
   if (flags.has('--published-jars')) {
     console.log(JSON.stringify(await readLatestPublishedJars({ stateDir }), null, 2));
+    return;
+  }
+  if (flags.has('--delivery-times')) {
+    console.log(JSON.stringify(readDeliveryTimings(stateDir), null, 2));
     return;
   }
   const configPath = join(stateDir, 'executor.json');
@@ -62,6 +67,8 @@ async function run() {
   if (config.schemaVersion !== 1 || config.localPreparation !== true || config.publicationAuthorized !== false)
     throw new Error('LIVE_CONFIG_AUTHORITY_REQUIRED');
   const queuePolicy = readQueuePolicy(config.queuePolicy);
+  const selectLtsBatch = createLtsBatchSelector({ stateDir, pauseLabelId: queuePolicy?.pauseLabelId });
+  const ltsGroups = createLtsGroupSelector({ stateDir, pauseLabelId: queuePolicy?.pauseLabelId });
   const deferred = config.preparationDeferrals ?? [];
   if (!Array.isArray(deferred) || deferred.some(scope =>
     ![scope?.cardId, scope?.entryActionId].every(id => typeof id === 'string' && /^[a-f0-9]{24}$/.test(id))))
@@ -150,24 +157,30 @@ async function run() {
     const plan = await readBackendPlan(stateDir, 'qa-evidence-plans', name);
     releases.push(createQaEvidenceRequest({ stateDir, plan, verifyAuthority, provider: createManagedQaProvider() }));
   }
+  function matchesXGestionScan(scan, job, release, stage) {
+    if (scan?.boardId !== release.qa.boardId || scan?.laneId !== release.qa.sourceListId) return false;
+    const card = scan.cards.find(card => card.cardId === release.cardId && card.entryActionId === release.entryActionId);
+    return card?.source === 'xgestion' && card.branch === release.branch && !card.pendingValidation &&
+      !card.labels?.some(label => label.id && label.id === queuePolicy?.pauseLabelId) &&
+      matchesPlanEvidence(release, job.prepared, card, stage) &&
+      (stage === 'qa-move' || (card.requirement === job.card.requirement && card.qaEvidence === job.card.qaEvidence &&
+        JSON.stringify(card.qaImageAttachments ?? []) === JSON.stringify(job.card.qaImageAttachments ?? [])));
+  }
   const planOptions = { stateDir,
     prepare(plan) {
       if (!isAbsolute(config.xgestionGithub ?? '')) throw new Error('LIVE_XG_SCOPE');
-      const release = createLiveXGestion({ plan, stateDir, route: routes[plan.branch], powershell, verifyAuthority,
+      const release = createLiveXGestion({ plan, stateDir, route: routes[plan.branch], powershell, verifyAuthority, selectLtsBatch, ltsGroups,
         async actionsDisabled() {
           const { stdout } = await command(config.xgestionGithub, ['api', 'repos/darioravello89/xgestion2/actions/permissions', '--jq', '.enabled'],
             { windowsHide: true, timeout: 25_000 });
           return stdout.trim() === 'false';
         },
         async isCurrent(job, release, stage) {
+          return matchesXGestionScan(await trello.scan().catch(() => null), job, release, stage);
+        },
+        async isCurrentGroup(pairs, stage) {
           const scan = await trello.scan().catch(() => null);
-          if (scan?.boardId !== release.qa.boardId || scan?.laneId !== release.qa.sourceListId) return false;
-          const card = scan.cards.find(card => card.cardId === release.cardId && card.entryActionId === release.entryActionId);
-          return card?.source === 'xgestion' && card.branch === release.branch && !card.pendingValidation &&
-            !card.labels?.some(label => label.id && label.id === queuePolicy?.pauseLabelId) &&
-            matchesPlanEvidence(release, job.prepared, card, stage) &&
-            (stage === 'qa-move' || (card.requirement === job.card.requirement && card.qaEvidence === job.card.qaEvidence &&
-              JSON.stringify(card.qaImageAttachments ?? []) === JSON.stringify(job.card.qaImageAttachments ?? [])));
+          return pairs.every(({ job, member }) => matchesXGestionScan(scan, job, member, stage));
         },
       });
       return { plan, release };

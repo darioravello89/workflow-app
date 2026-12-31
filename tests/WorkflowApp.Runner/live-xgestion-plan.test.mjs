@@ -49,6 +49,7 @@ async function fixture(t) {
 
 test('preparación aprobada sin plan genera uno solo, conservado tras reiniciar y liberar el checkout', async t => {
   const { job, stateDir, plans, make } = await fixture(t);
+  job.receipt.xgestion = { ...delivery, qaManual: 'QA Manual — Ticket 901 — Primera iteración\n\n' + delivery.qaManual };
   const first = make();
   assert.equal((await first.step(job)).phase, 'building');
   assert.equal((await first.step(job)).phase, 'building');
@@ -67,6 +68,22 @@ test('preparación aprobada sin plan genera uno solo, conservado tras reiniciar 
   assert.equal(await readFile(path, 'utf8'), saved);
   job.prepared.pin = job.receipt.pin = digest('otra');
   assert.equal((await make().step(job)).phase, 'delivery-blocked');
+});
+
+test('el plan automático de v189 usa su propio perfil y programa FTPS después de QA', async t => {
+  const { job, stateDir, plans, make } = await fixture(t);
+  const branch = 'release/189';
+  job.card.branch = job.prepared.branch = branch;
+  job.card.labels[1].name = 'v189';
+  const profiles = join(stateDir, 'xgestion-profiles');
+  const config = JSON.parse(await readFile(join(profiles, '189-lts.json'), 'utf8'));
+  config.branch = branch;
+  delete config.release.installer;
+  await writeFile(join(profiles, '189.json'), JSON.stringify(config));
+  const outcome = await make().step(job);
+  assert.equal(outcome.phase, 'building', outcome.reason);
+  assert.equal(plans[0].branch, branch);
+  assert.equal(plans[0].release.scope.qaFirst, true);
 });
 
 test('el recibo restituido conserva el pin y usa la nueva base y la huella del catálogo recompuesto', async t => {

@@ -277,6 +277,43 @@ test('keeps a recorded definition conflict and uses a separate decision key', as
   assert.ok(remote.has(definitionReceipt.key));
 });
 
+test('publica la revisión siguiente sólo si la anterior tiene un pedido de cambios verificado', async t => {
+  const { job, plan } = decision('qa-correction');
+  job.phase = 'approval_changes';
+  const key = `workflow-app:decision:${job.card.cardId}:${job.card.entryActionId}`;
+  const previous = { key, revision: 1, currentRevision: 1, threadId: sessionId, hash: 'a'.repeat(64),
+    id: remoteId, kind: 'decision', cardUrl: `https://trello.com/c/${job.card.shortLink}`,
+    state: 'answered', answeredAt: '2026-12-30T16:00:00Z', answer: { decision: 'approve', comment: '' } };
+  job.receipt.approval = { id: previous.id, key, revision: 1, hash: previous.hash, threadId: sessionId, state: 'answered' };
+  const { adapter, calls } = await fixture(t, {
+    decisionPlans: [{ ...plan, revision: 2, summary: 'Observaciones en todo el ancho.' }],
+    fetchImpl({ url, request, remote }) {
+      if (request.method === 'GET') {
+        return url.searchParams.get('revision') === '1'
+          ? Response.json({ success: true, data: previous })
+          : remote.has(key) ? Response.json({ success: true, data: remote.get(key) }) : missing();
+      }
+      const q = JSON.parse(request.body);
+      assert.equal(q.revision, 2);
+      assert.equal(q.summary, 'Observaciones en todo el ancho.');
+      previous.currentRevision = 2;
+      remote.set(key, { ...q, id: '997a45f2-6cc8-43ba-95b6-e9f02fa26ad5', currentRevision: 2, hash: digest(q),
+        state: 'pending', answeredAt: null, answer: null });
+      throw new Error('Se perdió sólo la respuesta al alta');
+    },
+  });
+  assert.equal((await adapter.check(job)).phase, 'approval_blocked');
+  assert.equal(calls.filter(c => c.method === 'POST').length, 0);
+  previous.answer = { decision: 'request_changes', comment: 'Usar el ancho completo.' };
+  const updated = await adapter.check(job);
+  assert.equal(updated.phase, 'approval_pending');
+  assert.equal(updated.approval.revision, 2);
+  assert.equal((await adapter.check(job)).approval.id, updated.approval.id);
+  assert.equal(calls.filter(c => c.method === 'POST').length, 1);
+  job.receipt.approval = updated.approval;
+  assert.equal((await adapter.check(job)).phase, 'approval_pending');
+});
+
 test('blocks a changed proposal or missing prototype before network access', async t => {
   const { adapter, calls } = await fixture(t);
   const visual = definition();

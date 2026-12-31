@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import * as delivery from '../../src/WorkflowApp.Runner/live-delivery.mjs';
 import { openLiveRelease } from '../../src/WorkflowApp.Runner/live-release.mjs';
+import { createLtsBatchSelector } from '../../src/WorkflowApp.Runner/live-lts-batch.mjs';
 
 const { advanceLiveDelivery } = delivery;
 
@@ -18,6 +19,94 @@ const scope = {
 const jar = { sha256: 'b'.repeat(64), sizeBytes: 93 };
 const installer = { sha256: 'c'.repeat(64), sizeBytes: 201, sourceJarSha256: jar.sha256 };
 const guide = { cardId: scope.cardId, entryActionId: scope.entryActionId, commentId: '5'.repeat(24), sha256: jar.sha256 };
+
+test('another group can hand off to QA while the preceding production transfer is active', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-independent-delivery-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const first = { ...scope, ltsBatchId: 'b'.repeat(64), ltsBatchMode: 'batch-final', ltsMembers: [] };
+  const next = { ...first, cardId: '7'.repeat(24), entryActionId: '8'.repeat(24), commit: 'f'.repeat(40),
+    ltsBatchId: 'c'.repeat(64) };
+  let startProduction;
+  const productionActive = new Promise(resolve => { startProduction = resolve; });
+  let finishProduction;
+  const transfer = new Promise(resolve => { finishProduction = resolve; });
+  const run = (current, wait = false) => advanceLiveDelivery({ stateDir, runtimeDirectory: null, scope: current,
+    provider: { async observe(step) {
+      if (wait && step === 'jar-ftps') { startProduction(); await transfer; }
+      return { state: 'applied', receipt: { ...receipt(step), commit: current.commit,
+        ...(step.startsWith('qa-') && { cardId: current.cardId, entryActionId: current.entryActionId }) } };
+    } },
+  });
+  const processing = run(first, true);
+  try {
+    await productionActive;
+    const qa = await run(next);
+    assert.equal(qa.qaVerified, true);
+    assert.equal(qa.operations.find(x => x.step === 'jar-ftps').verified, false);
+    assert.ok(qa.timing.qaAt && !qa.timing.publishedAt);
+  } finally {
+    finishProduction();
+    await processing;
+  }
+  const finished = await run(next);
+  assert.equal(finished.complete, true);
+  assert.ok(finished.timing.publishedAt);
+});
+
+test('the whole LTS group uses one JAR and independent QA receipts before FTPS', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-group-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const second = { ...scope, cardId: '7'.repeat(24), entryActionId: '8'.repeat(24) };
+  const group = { ...scope, ltsBatchId: 'e'.repeat(64), ltsBatchMode: 'batch-final', ltsMembers: [second] };
+  const calls = [];
+  const run = ready => advanceLiveDelivery({ stateDir, runtimeDirectory: null, scope: group,
+    provider: { async observe(step) {
+      calls.push(step);
+      if (!ready && step === 'qa-move:0') return { state: 'unknown' };
+      if (step.endsWith(':0')) return { state: 'applied', receipt: { ...receipt(step.split(':')[0]),
+        cardId: second.cardId, entryActionId: second.entryActionId, commentId: '9'.repeat(24) } };
+      return { state: 'applied', receipt: receipt(step) };
+    } },
+  });
+  const partial = await run(false);
+  assert.equal(partial.qaVerified, false);
+  assert.equal(calls.includes('jar-ftps'), false);
+  assert.equal((await run(true)).complete, true);
+  assert.equal(calls.filter(step => step === 'jar-seal').length, 1);
+  assert.equal(calls.filter(step => step === 'jar-drive').length, 1);
+  assert.equal(calls.filter(step => step === 'jar-ftps').length, 1);
+  const proof = delivery.readXGestionDelivery(stateDir, { ...second, source: 'xgestion', pendingQaCommentId: second.qaCommentId });
+  assert.equal(proof?.commit, scope.commit);
+  assert.equal(proof?.commentId, '9'.repeat(24));
+});
+
+test('delivery telemetry records the JAR, Drive, QA and production separately across restarts', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-release-time-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const current = { ...scope, ltsBatchId: 'e'.repeat(64), ltsBatchMode: 'batch-final', ltsMembers: [] };
+  const started = Date.parse('2026-12-30T14:00:00Z');
+  let elapsed = 0;
+  const minutes = 60_000;
+  const timings = { 'jar-seal': 32, 'jar-drive': 41, 'qa-comment': 42, 'qa-move': 43,
+    'jar-ftps': 45, 'installer-seal': 51, 'installer-drive': 60, 'installer-ftps': 66 };
+  const run = production => advanceLiveDelivery({ stateDir, runtimeDirectory: null, scope: current,
+    clock: () => new Date(started + elapsed).toISOString(), provider: { async observe(step) {
+      if (!production && timings[step] > 43) return { state: 'unknown' };
+      elapsed = timings[step] * minutes;
+      return { state: 'applied', receipt: receipt(step) };
+    } },
+  });
+  await run(false);
+  const [pending] = delivery.readDeliveryTimings(stateDir);
+  assert.equal(pending.executionToQaMs, 43 * minutes);
+  assert.equal(pending.productionAfterQaMs, null);
+  await run(true);
+  const [complete] = delivery.readDeliveryTimings(stateDir);
+  assert.equal(complete.jarMs, 32 * minutes);
+  assert.equal(complete.driveMs, 9 * minutes);
+  assert.equal(complete.executionToQaMs, 43 * minutes);
+  assert.equal(complete.productionAfterQaMs, 23 * minutes);
+});
 
 function receipt(step) {
   const artifact = step.startsWith('installer-') ? installer : jar;
@@ -62,6 +151,103 @@ test('can verify FTPS while Chrome waits, gates QA on both, and never repeats QA
   assert.equal(final.complete, true);
   assert.equal(final.operations.find(op => op.step === 'qa-comment').attempts, 1);
   assert.deepEqual(applied.slice(4), ['installer-seal', 'installer-drive', 'installer-ftps']);
+});
+
+test('delivers the LTS batch through Drive, then updates FTPS and the installer only from the final JAR', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-lts-batch-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const batch = 'e'.repeat(64);
+  const prior = { ...scope, cardId: '6'.repeat(24), entryActionId: '7'.repeat(24), commit: '9'.repeat(40) };
+  const first = { ...scope, ltsBatchId: batch, ltsBatchMode: 'drive-qa' };
+  const last = { ...first, cardId: '7'.repeat(24), entryActionId: '8'.repeat(24), commit: 'f'.repeat(40),
+    ltsBatchMode: 'batch-final' };
+  const applied = [];
+  const run = current => {
+    const done = new Map();
+    const output = step => ({ ...receipt(step), commit: current.commit,
+      ...(step.startsWith('qa-') && { cardId: current.cardId, entryActionId: current.entryActionId }) });
+    return advanceLiveDelivery({ stateDir, scope: current, runtimeDirectory: null, authorize: () => true,
+      provider: {
+        async observe(step) { return done.has(step) ? { state: 'applied', receipt: output(step) } : { state: 'absent' }; },
+        async apply(step) { applied.push([current.commit, step]); done.set(step, true); },
+      },
+    });
+  };
+  assert.equal((await run(prior)).complete, true);
+  applied.length = 0;
+  assert.equal((await run(first)).complete, true);
+  assert.deepEqual(applied.map(([, step]) => step), ['jar-seal', 'jar-drive', 'qa-comment', 'qa-move']);
+  const card = { source: 'xgestion', ...first, pendingQaCommentId: first.qaCommentId };
+  assert.equal(delivery.readXGestionDelivery(stateDir, card)?.closed, true);
+  const bases = delivery.readPriorAliasEvidence(stateDir, last);
+  assert.equal(bases.get('jar-drive').commit, first.commit);
+  assert.equal(bases.get('jar-ftps').commit, prior.commit);
+  assert.equal(bases.get('installer-ftps').commit, prior.commit);
+  assert.equal((await run(last)).complete, true);
+  assert.deepEqual(applied.filter(([commit]) => commit === last.commit).map(([, step]) => step),
+    ['jar-seal', 'jar-drive', 'qa-comment', 'qa-move', 'jar-ftps', 'installer-seal', 'installer-drive', 'installer-ftps']);
+  assert.equal((await run(last)).complete, true);
+  assert.equal(applied.filter(([, step]) => step.endsWith('-ftps')).length, 2);
+});
+
+test('keeps a closed LTS batch across restart, waits for its Drive handoffs, and queues a late admission for the next batch', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-lts-members-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const job = (cardId, action, branch = scope.branch) => ({ inLane: true, phase: 'prepared',
+    card: { source: 'xgestion', kind: 'qa-correction', branch, cardId, entryActionId: action,
+      pendingQaCommentId: scope.qaCommentId } });
+  const first = job(scope.cardId, scope.entryActionId);
+  const last = job('7'.repeat(24), '8'.repeat(24));
+  const late = job('9'.repeat(24), 'a'.repeat(24));
+  const other = job('b'.repeat(24), 'c'.repeat(24), 'release/189');
+  let snapshot = [first, last, other];
+  let select = createLtsBatchSelector({ stateDir });
+  const choose = current => select(current, () => snapshot);
+  const deliver = (current, choice, commit) => advanceLiveDelivery({ stateDir, runtimeDirectory: null,
+    scope: { ...scope, ...current.card, ...choice.scope, commit },
+    provider: { async observe(step) { return { state: 'applied', receipt: { ...receipt(step), commit,
+      ...(step.startsWith('qa-') && { cardId: current.card.cardId, entryActionId: current.card.entryActionId }) } }; } },
+  });
+
+  const start = await choose(first);
+  assert.equal(start.scope.ltsBatchMode, 'drive-qa');
+  select = createLtsBatchSelector({ stateDir });
+  snapshot = [...snapshot, late];
+  assert.deepEqual(await choose(first), start);
+  assert.equal((await choose(last)).phase, 'waiting');
+  assert.deepEqual(await choose(other), { scope: {} });
+  assert.equal((await deliver(first, start, scope.commit)).complete, true);
+  assert.equal((await choose(late)).phase, 'waiting');
+  const finish = await choose(last);
+  assert.equal(finish.scope.ltsBatchMode, 'batch-final');
+  assert.equal(finish.scope.ltsBatchId, start.scope.ltsBatchId);
+  assert.deepEqual(finish.predecessors, [scope.commit]);
+  assert.equal((await deliver(last, finish, 'f'.repeat(40))).complete, true);
+  snapshot = [late, other];
+  const next = await choose(late);
+  assert.equal(next.scope.ltsBatchMode, 'batch-final');
+  assert.notEqual(next.scope.ltsBatchId, start.scope.ltsBatchId);
+});
+
+test('lets a pre-upgrade LTS commit close before fixing the next batch membership', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-lts-previous-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const card = { source: 'xgestion', kind: 'qa-correction', branch: scope.branch,
+    cardId: scope.cardId, entryActionId: scope.entryActionId, pendingQaCommentId: scope.qaCommentId };
+  const previous = { card, inLane: true, phase: 'prepared' };
+  const next = { ...previous, card: { ...card, cardId: '7'.repeat(24) } };
+  const key = createHash('sha256').update(`${card.cardId}:${card.entryActionId}`).digest('hex');
+  const directory = join(stateDir, 'xgestion-operations', key);
+  await mkdir(directory, { recursive: true });
+  await writeFile(join(directory, 'prepared-commit.json'), '{}');
+  const choose = createLtsBatchSelector({ stateDir });
+  const listJobs = () => [previous, next];
+  assert.equal((await choose(next, listJobs)).phase, 'waiting');
+  assert.deepEqual(await choose(previous, listJobs), { scope: {} });
+  assert.equal((await advanceLiveDelivery({ stateDir, runtimeDirectory: null, scope,
+    provider: { async observe(step) { return { state: 'applied', receipt: receipt(step) }; } },
+  })).complete, true);
+  assert.equal((await choose(next, listJobs)).scope.ltsBatchMode, 'batch-final');
 });
 
 test('never issues an uncertain effect twice and rejects a proof from another destination', async t => {

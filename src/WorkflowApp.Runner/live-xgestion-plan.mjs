@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
-import { portalQaPriority, qaPlanFingerprint } from './live-qa.mjs';
+import { portalQaPriority, qaPlanFingerprint, xGestionQaGuide } from './live-qa.mjs';
 import { preparedBaseline } from './live-portal-publish.mjs';
 
 const catalogue = 'src/META-INF/xsoft/novedades.json';
@@ -78,8 +78,10 @@ async function buildPlan(stateDir, directory, job, provider) {
   const { card, prepared, receipt } = job;
   const version = /^release\/(\d{3}(?:-lts)?)$/.exec(card.branch)?.[1];
   const profile = version && await localJson(join(stateDir, 'xgestion-profiles', version + '.json'));
-  requireProof(profile?.branch === card.branch && profile.qa && profile.release?.scope &&
-    job.inLane && job.resource && !relative(job.resource, prepared.checkout), 'Verificar el perfil y la reserva de la rama.');
+  requireProof(profile?.branch === card.branch && profile.qa && profile.release?.scope,
+    `Falta configurar los destinos verificados de ${card.branch}.`);
+  requireProof(job.inLane && job.resource && !relative(job.resource, prepared.checkout),
+    'Falta la reserva verificada del checkout para integrar el correctivo.');
   const { priorityKind, branch } = portalQaPriority(card.labels ?? [], card.name);
   const initial = card.kind === 'first-iteration' && card.pendingQaCommentId === null;
   const approval = receipt.approval;
@@ -100,14 +102,14 @@ async function buildPlan(stateDir, directory, job, provider) {
   const delivery = review?.delivery ?? receipt.xgestion;
   requireProof(receipt.tests?.length && delivery?.qaManual && typeof delivery.qaManual === 'string',
     'Falta la guía de QA o la evidencia de las pruebas focales.');
-  const guide = delivery.qaManual.trim().replace(/^QA Manual\s*\r?\n/i, '').trim();
+  const guide = xGestionQaGuide(delivery.qaManual);
   const catalogFile = join(prepared.checkout, catalogue);
   const bytes = await readFile(catalogFile);
   requireProof(sha(bytes) === receipt.files.find(f => f.path === catalogue)?.sha256,
     'El catálogo de novedades cambió desde la preparación.');
   const entries = JSON.parse(bytes.toString('utf8').replace(/^\uFEFF/, ''));
   const matches = entries.filter(e => String(e.referencia) === String(card.ticket) && e.titulo && guide.includes(e.titulo));
-  requireProof(matches.length === 1 && guide.length <= 12000 && !guide.includes('```') &&
+  requireProof(matches.length === 1 && guide.length <= 12000 && !guide.includes('```') && !/^QA Manual\b/i.test(guide) &&
     !/^Referencia:\s*XSOFT-QA:/im.test(guide) &&
     /Novedades para verificar/i.test(guide), 'Verificar en la guía el título literal de la novedad del ticket.');
   const record = matches[0];
@@ -121,7 +123,8 @@ async function buildPlan(stateDir, directory, job, provider) {
     title, body, noveltyTitle: record.titulo, qaReturnId: card.pendingQaCommentId, preparationEvidence: prepared.evidenceSha256,
     ...(initial && { approval: { id: approval.id, revision: approval.revision, hash: approval.hash } }),
     qa: { ...qa, ...await qaScope(provider, card, qa, delivery), guide, priorityKind },
-    release: { ...release, scope: { ...release.scope, owner, qaListId: qa.qaListId },
+    release: { ...release, scope: { ...release.scope, owner, qaListId: qa.qaListId,
+      ...(!branch.endsWith('-lts') && { qaFirst: true }) },
       directory: join(directory, 'artifacts') } };
 }
 

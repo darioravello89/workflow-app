@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, sep } from 'node:path';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { withLiveExecutor } from '../../src/WorkflowApp.Runner/live-executor.mjs';
@@ -18,6 +18,37 @@ const jobKey = card => `${card.cardId}:${card.entryActionId}`;
 const criticalLabelId = 'a'.repeat(24);
 const pauseLabelId = 'b'.repeat(24);
 const pauseLabel = { id: pauseLabelId, name: 'Pausa Workflow' };
+
+test('reconoce una reserva escrita con otra forma de la misma ruta sin frenar otro worktree', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-resource-path-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const owner = { ...card('1'), ticket: 26023 };
+  const waiting = card('2');
+  const independent = card('3', 'latest');
+  const checkout = join(stateDir, 'lts');
+  const alias = process.platform === 'win32' ? checkout.replaceAll('\\', '/') : checkout + sep + '.';
+  const journal = openLiveJournal(join(stateDir, 'jobs.sqlite'));
+  journal.observe(scan(owner));
+  journal.transitions(jobKey(owner), { phase: 'prepared', resource: alias }, owner.entryAt);
+  journal.close();
+  const launched = [];
+
+  await withLiveExecutor({
+    stateDir, routes: { lts: { checkout }, latest: { checkout: join(stateDir, 'latest') } },
+    trello: { scan: async () => scan(owner, waiting, independent) }, verifyAuthority: async () => true,
+    worker: { async prepare({ card, route }) { launched.push(card.cardId); return { checkout: route.checkout }; },
+      async run() { return result; } },
+    async action({ tick, read }) {
+      await tick();
+      await tick();
+      const record = read().find(job => job.id === jobKey(waiting));
+      assert.equal(record.phase, 'waiting');
+      assert.match(record.reason, /reservado por la tarjeta #26023/);
+    },
+  });
+
+  assert.deepEqual(launched, [independent.cardId]);
+});
 
 test('muestra la rama elegida pendiente de validación y permite que otra tarjeta avance', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-manual-validation-'));
@@ -52,7 +83,9 @@ test('muestra la rama elegida pendiente de validación y permite que otra tarjet
   assert.equal(publications, 0);
 });
 
-test('una entrega cerrada por el operador libera la reserva histórica tras cotejar el checkout', async t => {
+for (const unsealed of [false, true]) test(unsealed
+  ? 'una entrega cerrada libera el intento incierto sólo cuando se verifica que terminó sin archivos'
+  : 'una entrega cerrada por el operador libera la reserva histórica tras cotejar el checkout', async t => {
   const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-completed-'));
   t.after(() => rm(stateDir, { recursive: true, force: true }));
   const branch = 'release/189';
@@ -82,11 +115,11 @@ test('una entrega cerrada por el operador libera la reserva histórica tras cote
   };
   const register = () => advanceLiveDelivery({ stateDir, scope, provider });
   const journal = openLiveJournal(join(stateDir, 'jobs.sqlite'));
-  journal.observe(scan(owner));
+  journal.observe(scan(unsealed ? { ...owner, pendingQaCommentId: null } : owner));
   const prepared = { cardId: owner.cardId, entryActionId: owner.entryActionId, pendingQaCommentId: qaCommentId,
-    branch, checkout, head: 'b'.repeat(40), pin: 'c'.repeat(64) };
-  journal.transitions(jobKey(owner), { phase: 'prepared', resource: checkout, prepared,
-    receipt: { pin: prepared.pin, files: [{ path: 'fix.java', change: ' M', sha256: 'd'.repeat(64) }] } }, owner.entryAt);
+    branch, checkout, jobId: workerId(jobKey(owner), 0), head: unsealed ? commit : 'b'.repeat(40), pin: 'c'.repeat(64) };
+  journal.transitions(jobKey(owner), { phase: unsealed ? 'uncertain' : 'prepared', resource: checkout, prepared,
+    receipt: unsealed ? null : { pin: prepared.pin, files: [{ path: 'fix.java', change: ' M', sha256: 'd'.repeat(64) }] } }, owner.entryAt);
   journal.close();
 
   let canReconcile = false;
@@ -102,7 +135,7 @@ test('una entrega cerrada por el operador libera la reserva histórica tras cote
         assert.equal(proof.commit, commit);
         assert.equal(proof.commentId, qaCommentId);
         checks++;
-        return canReconcile ? archivedPreparation : false;
+        return canReconcile ? (unsealed ? true : archivedPreparation) : false;
       },
       async prepare({ card: value }) { launched.push(value.cardId); return { checkout }; },
       async run() { return result; },
@@ -125,7 +158,7 @@ test('una entrega cerrada por el operador libera la reserva histórica tras cote
       assert.equal(prior.phase, 'delivered');
       assert.equal(prior.resource, null);
       assert.equal(prior.receipt.xgestionDelivery.commit, commit);
-      assert.deepEqual(prior.receipt.archivedPreparation, archivedPreparation);
+      assert.deepEqual(prior.receipt.archivedPreparation, unsealed ? undefined : archivedPreparation);
       assert.deepEqual(launched, [next.cardId]);
     },
   });
@@ -1036,6 +1069,63 @@ test('starts local development once from the current approved revision', async t
     assert.equal(job.attempts, 2);
     assert.deepEqual(job.receipt.approval, approval);
   } finally { reader.close(); }
+});
+
+test('conserva la aprobación y retoma pronto al publicarse los commits anteriores', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'workflow-app-approved-pending-push-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const branch = 'release/189-lts';
+  const current = { ...card('1', branch), source: 'xgestion', kind: 'first-iteration' };
+  const checkout = join(stateDir, 'sources');
+  const approval = { id: 'approval-fixture', revision: 1, state: 'answered', decision: 'approve' };
+  const approvedDefinition = { branch, approval };
+  const journal = openLiveJournal(join(stateDir, 'jobs.sqlite'));
+  journal.observe(scan(current));
+  journal.transitions(jobKey(current), { phase: 'approval_approved', next: 'Aprobación registrada.', attempts: 20, receipt: { approval },
+    prepared: { readOnly: true, pin: 'approved-proposal', branch } }, current.entryAt);
+  journal.close();
+  let instant = Date.parse('2026-12-11T12:01:00Z');
+  let pushed = false;
+  const checkedWaits = [];
+  const launched = [];
+  const options = {
+    stateDir, trello: { scan: async () => scan(current) }, verifyAuthority: async () => true,
+    routes: { [branch]: { checkout, branch } }, clock: () => new Date(instant).toISOString(),
+    approvals: { async check(job) {
+      checkedWaits.push(job.reason);
+      return { phase: 'approval_approved', next: 'Aprobación registrada.', approval, approvedDefinition };
+    } },
+    worker: { async prepare() {
+      if (!pushed) throw Object.assign(new Error(), { code: 'WORKER_BRANCH_AHEAD' });
+      return { checkout, approvedDefinition };
+    }, async run({ approvedDefinition }) { launched.push(approvedDefinition.approval); return result; } },
+    action: ({ tick }) => tick(),
+  };
+  const read = () => {
+    const db = openLiveJournal(join(stateDir, 'jobs.sqlite'));
+    try { return db.get(jobKey(current)); } finally { db.close(); }
+  };
+  await withLiveExecutor(options);
+  const waiting = read();
+  assert.equal(waiting.phase, 'approval_approved');
+  assert.match(waiting.reason, /commits locales pendientes de publicación/);
+  assert.match(waiting.next, /retoma automáticamente/);
+  assert.equal(Date.parse(waiting.retryAt) - instant, 30_000);
+  assert.deepEqual(waiting.receipt.approval, approval);
+  instant += 30_000;
+  await withLiveExecutor(options);
+  assert.equal(read().reason, waiting.reason);
+  const db = new DatabaseSync(join(stateDir, 'jobs.sqlite'), { readOnly: true });
+  try {
+    const rows = db.prepare('select reason from transitions where job_id=? and phase=? order by id').all(jobKey(current), 'approval_approved');
+    assert.deepEqual(rows.map(row => row.reason), [null, waiting.reason, waiting.reason]);
+  } finally { db.close(); }
+  pushed = true;
+  instant += 30_000;
+  await withLiveExecutor(options);
+  assert.deepEqual(checkedWaits, [null, waiting.reason, waiting.reason]);
+  assert.deepEqual(launched, [approval]);
+  assert.equal(read().phase, 'prepared');
 });
 
 test('publishes a planned decision for a closed block without occupying its checkout', async t => {

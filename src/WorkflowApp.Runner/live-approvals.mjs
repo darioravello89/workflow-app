@@ -63,7 +63,7 @@ function questionFor(job, decision) {
   // The server hashes the normalized object in this field order.
   const question = {
     key: `workflow-app:${kind}:${card.cardId}:${card.entryActionId}`,
-    revision: 1,
+    revision: decision?.revision ?? 1,
     kind,
     title: text(decision ? decision.title : card.name, 'título', 180),
     summary: text(decision ? decision.summary : receipt.approvalSummary ?? job.reason, 'resumen', 3000),
@@ -228,13 +228,30 @@ export function createLiveApprovals({ envPath, verifyAuthority, fetchImpl = fetc
         const { evidenceSha256, branch } = job.prepared;
         const scope = { evidenceSha256, branch };
         const expected = legacy && recorded?.key === legacy.key ? legacy : question;
-        if (recorded != null && !recordedScope(recorded, expected))
+        const newRevision = expected.revision > 1 && recorded?.key === expected.key &&
+          recorded.revision === expected.revision - 1 && recorded.state === 'answered' &&
+          recorded.threadId === expected.threadId && uuid.test(recorded.id ?? '') && /^[0-9a-f]{64}$/.test(recorded.hash ?? '');
+        if ((recorded != null && !recordedScope(recorded, expected) && !newRevision) ||
+            (expected.revision > 1 && !recorded))
           throw new ApprovalError('La consulta registrada no coincide con el alcance de la propuesta.',
             'Conciliar el comprobante de aprobación antes de reenviar.');
         const token = await tokenFrom(envPath);
+        let predecessor;
+        if (newRevision) {
+          predecessor = await read(token, { key: expected.key, revision: recorded.revision });
+          if (predecessor === notFound || predecessor.id !== recorded.id || predecessor.key !== recorded.key ||
+              predecessor.revision !== recorded.revision || predecessor.hash !== recorded.hash ||
+              predecessor.threadId !== recorded.threadId || predecessor.kind !== expected.kind || predecessor.cardUrl !== expected.cardUrl ||
+              predecessor.state !== 'answered' || predecessor.answer?.decision !== 'request_changes' ||
+              typeof predecessor.answer.comment !== 'string' || !predecessor.answer.comment.trim() ||
+              !Number.isFinite(Date.parse(predecessor.answeredAt)) ||
+              ![recorded.revision, expected.revision].includes(predecessor.currentRevision))
+            throw new ApprovalError('La revisión anterior no tiene un pedido de cambios verificable.',
+              'Revisar la respuesta de la propuesta en XPortal.');
+        }
         const current = await read(token, expected);
-        if (current !== notFound) return verifiedState(current, expected, scope, recorded);
-        if (recorded)
+        if (current !== notFound) return verifiedState(current, expected, scope, newRevision ? null : recorded);
+        if (recorded && (!newRevision || predecessor.currentRevision !== recorded.revision))
           throw new ApprovalError('La consulta ya registrada no se encontró al verificar la bandeja.',
             'Conciliar el comprobante original en XPortal.');
         if (legacy) {
